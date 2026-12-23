@@ -28,8 +28,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   PowerShell does NOT work as a test driver: it reads the descriptor and stops.)
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
-- **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
-  The host's H.264 path is shared code: on macOS `video.cpp` picks `h264_videotoolbox`.
+- **Next task: macOS.** Nothing has been compiled on a Mac yet. Start with the viewer and the
+  GUI (portable today) against the Windows host, then write the Mac host. Plan, contracts and
+  known gaps: "macOS: plan" below.
 
 ## Layout
 
@@ -72,8 +73,9 @@ brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 `CMakeLists.txt` currently only prints a message for `APPLE`; the host target must be added
-there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as the
+there (`enable_language(OBJCXX)`, add the `.mm` files, link the frameworks). Define it as the
 `rdesk_host` static library (like the Windows branch) and the GUI picks it up automatically.
+Dear ImGui is fetched with git at configure time (network needed once).
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
@@ -101,30 +103,104 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as 
   `CGEventGetLocation(CGEventCreate(NULL))` (points → pixels), shape from
   `NSCursor.currentSystemCursor` (image + hotSpot), polled in `grab()`.
   Unverified on macOS: SDL color-cursor sizing on Retina in the viewer (`applyLocalCursor`).
+- **Clipboard text** (`clipboard.h`): `start(onChange)` calls back with UTF-8 text (convert
+  `\r\n`/`\r` with `toLf()`), `setText()` writes it; both follow the clipboard rules in
+  Conventions. The host already wires it up in `host_server.cpp`.
+- **Files on the clipboard** (`clipfiles.h`, used by host *and* viewer): `onCopy(paths)` when
+  files are copied locally (absolute paths; `ClipTransfer` walks folders), `offer(listId,
+  entries)` to make the peer's files pasteable, `open` to pull one. Data moves only on paste
+  on Windows; see the macOS plan for how a Mac does it.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
   arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
   re-encodes the last image a few times while the screen is idle, to sharpen it). ScreenCaptureKit is push-based:
   keep the latest frame under a mutex + condition variable and copy it out in `grab()`.
 
-## macOS host: suggested steps
+## macOS: plan
 
-1. `src/host/capture_mac.mm`: `SCShareableContent` → main display → `SCContentFilter` +
-   `SCStreamConfiguration` (BGRA, physical size, `minimumFrameInterval`, `showsCursor = NO`
-   to match Windows) → `SCStream` with an `SCStreamOutput` delegate.
-2. `src/host/input_mac.mm`: `CGEventPost(kCGHIDEventTap, ...)`.
-2b. `src/host/clipboard_mac.mm`: NSPasteboard has no change notification, so poll
-   `changeCount` (~250 ms) on a background thread; read/write `NSPasteboardTypeString`.
-   Keep the Windows rules (see below).
-3. `host/main.cpp` and `app/main.cpp`: guard Windows-only bits with `#ifdef _WIN32`
-   (`app/main.cpp` already does).
-4. CMake: `if(APPLE)` host target with frameworks ScreenCaptureKit, CoreGraphics,
-   CoreMedia, CoreVideo, Foundation, ApplicationServices; ARC (`-fobjc-arc`).
-5. Permissions: the host needs **Screen Recording** and **Accessibility** (System Settings →
-   Privacy & Security). Check with `CGPreflightScreenCaptureAccess()` /
-   `AXIsProcessTrusted()` and print a clear message instead of streaming black frames.
-   When run from Terminal, the permission is granted to the terminal app.
-6. Test: `rdesk-viewer 127.0.0.1 --password x --view-only --save first.jpg` on the Mac, then
-   Windows viewer → Mac host and Mac viewer → Windows host over the LAN.
+Order: get the portable parts running on the Mac first (they also validate the Windows host
+from another machine), then write the host. Build with Apple Clang (Xcode command-line tools).
+
+### 1. Viewer and GUI on the Mac (no new platform code)
+
+- Build `rdesk-viewer` and `rdesk` with the Homebrew packages above; connect to the Windows
+  host over the LAN. Neither has ever been compiled on macOS, so expect small fixes.
+- Things to check there, all unverified so far:
+  - Retina: `matchRenderScaleToWindow()` and the GUI's `io.DisplayFramebufferScale` path;
+    mouse mapping (`toRemote`) must land where you click.
+  - Remote cursor in control mode: `applyLocalCursor()` sizes the SDL color cursor in window
+    coordinates; on Retina it may come out half or double size.
+  - Clipboard text both ways (the viewer uses SDL's clipboard, so no Mac code is needed).
+  - Drag-and-drop and *Send files...* (`SDL_ShowOpenFileDialog`) to the Windows host.
+- Known gaps the Mac build will hit:
+  - `src/app/main.cpp` `openFolder()` builds `"file:///" + path`; on macOS the path already
+    starts with `/`, so use `"file://" + path` there.
+  - **Cmd vs Ctrl**: keys travel as HID usages, so Cmd+C on a Mac viewer arrives on Windows as
+    Win+C. Decide (ask the user) whether the viewer should map Cmd↔Ctrl when the two sides
+    differ; that needs the host's OS in `Welcome` (protocol bump) or a viewer option.
+  - Files on the clipboard are Windows-only (`clipfiles_none.cpp` on macOS): the Mac viewer
+    simply won't offer or announce copied files until step 2e.
+
+### 2. The Mac host
+
+a. `src/host/capture_mac.mm` (ScreenCaptureKit, macOS 12.3+): `SCShareableContent`
+   (async: wait on a semaphore in `init()`) → main display → `SCContentFilter` +
+   `SCStreamConfiguration` (32BGRA, physical pixel size = points × backing scale,
+   `minimumFrameInterval`, `showsCursor = NO`, `queueDepth` small) → `SCStream` with an
+   `SCStreamOutput` on a serial dispatch queue. Keep the newest frame under a mutex +
+   condition variable; `grab()` copies it out (see the `grab()` contract). Skip sample
+   buffers whose `SCStreamFrameInfo` status isn't `complete` (idle frames carry no image).
+   Cursor (`cursor()`): position from `CGEventGetLocation(CGEventCreate(NULL))` in global
+   points, relative to `CGDisplayBounds(CGMainDisplayID())`, normalized 0..65535; shape from
+   `[NSCursor currentSystemCursor]`: render its `NSImage` into a BGRA `CGBitmapContext` at the
+   display's backing scale (so it matches capture pixels), un-premultiply alpha, scale the
+   hotspot too; bump `shapeSerial` only when the image changes (hash the pixels). Poll both
+   in `grab()`. If the main display changes size, return `Lost` so the host re-creates it.
+b. `src/host/input_mac.mm`: `CGEventPost(kCGHIDEventTap, ...)` with a `CGEventSource`
+   (`kCGEventSourceStateHIDSystemState`). Map 0..65535 to `CGDisplayBounds` (points). Track
+   held buttons and send `kCGEvent*MouseDragged` while held; set the click count for double
+   clicks (`kCGMouseEventClickState`, from timing/position). Wheel: `CGEventCreateScrollWheelEvent`
+   in line units (dy/120). Keys: a HID usage → `kVK_*` table (counterpart of `buildKeyTable()`
+   in `input_win.cpp`); keep a modifier mask from 0xE0–0xE7 and set it with
+   `CGEventSetFlags` on every key event.
+c. `src/host/clipboard_mac.mm`: NSPasteboard has no change notification; poll `changeCount`
+   every ~250 ms on a background thread, read/write `NSPasteboardTypeString`, remember the
+   `changeCount` after our own writes so they don't echo. Same rules as Windows.
+d. `src/host/main.cpp`: guard `<windows.h>` / `SetProcessDpiAwarenessContext` with
+   `#ifdef _WIN32`. Everything else in `host_server.cpp` is portable.
+e. `src/common/clipfiles_mac.mm` (serves the host *and* the Mac viewer): detect copies by
+   polling `changeCount` for `NSPasteboardTypeFileURL` items → `onCopy(paths)`. Pasting:
+   Finder has no lazy "virtual file" paste (file promises exist only for drag and drop), so
+   `offer()` must download first: pull the list with `open` into a per-list temp folder
+   (e.g. `~/Library/Caches/rdesk/clip/<listId>/`), then write those file URLs to the
+   pasteboard and record its `changeCount` (no echo). Ask the user for a size limit (e.g.
+   automatic up to ~200 MB, otherwise skip with a log line) so copying a huge folder on
+   Windows doesn't silently download it. Delete the temp folder on disconnect / next list.
+   Keep the teardown order: `ClipTransfer::close()` first, so a running download fails fast.
+   Also: the host sets the `kFeatureClipFiles` bit from config only; make it also require
+   `ClipFiles::create()` to succeed, so a host without support doesn't advertise it.
+f. CMake, `if(APPLE)`: `enable_language(OBJCXX)`; `rdesk_host` from `host_server.cpp` +
+   the `.mm` files, ARC (`-fobjc-arc`), frameworks ScreenCaptureKit, CoreGraphics, CoreMedia,
+   CoreVideo, AppKit, ApplicationServices; swap `clipfiles_none.cpp` for `clipfiles_mac.mm`
+   in `rdesk_common` and link AppKit there.
+g. Permissions: **Screen Recording** (ScreenCaptureKit) and **Accessibility** (`CGEventPost`)
+   in System Settings → Privacy & Security. Check with `CGPreflightScreenCaptureAccess()` /
+   `AXIsProcessTrusted()` at start and log a clear message instead of streaming black frames
+   or dropping input (`CGRequestScreenCaptureAccess()` shows the prompt once). From Terminal
+   the grant goes to the terminal app. For the GUI, build `rdesk` as an app bundle
+   (`MACOSX_BUNDLE`, an `Info.plist` with a fixed bundle id) and sign it with a stable
+   identity: macOS ties the grant to the code signature, so ad-hoc re-signed rebuilds can
+   lose it and must be re-approved.
+
+### 3. Tests
+
+- On the Mac alone: `rdesk-host` + `rdesk-viewer 127.0.0.1 --password x --view-only --stats
+  --seconds 10 --save first.jpg` (picture, colors, size, fps); `--codec jpeg` to compare;
+  `--pull-dir` for clipboard files once 2e exists.
+- Across the LAN, both directions (Windows viewer → Mac host, Mac viewer → Windows host):
+  real mouse and keyboard (drags, double clicks, shortcuts, non-US keys), clipboard text
+  with Vietnamese and multi-line text, drop/Send files, copy and paste of files, remote
+  cursor shapes. Two machines are also the first real test of everything marked "one PC"
+  in Status.
 
 ## Conventions
 
