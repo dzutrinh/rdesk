@@ -1,0 +1,17 @@
+// Platform-neutral input injection.
+// Windows: SendInput (input_win.cpp). macOS: CGEvent (input_mac.mm, to do).
+#pragma once
+#include <cstdint>
+
+namespace rd::input {
+
+// Normalized coordinates on the captured (primary) display: 0..65535.
+void mouseMove(uint16_t nx, uint16_t ny);
+// button: 1=left 2=middle 3=right 4=X1 5=X2
+void mouseButton(uint8_t button, bool down);
+// 120 units per wheel notch; positive dy scrolls up, positive dx scrolls right.
+void mouseWheel(int16_t dx, int16_t dy);
+// hidUsage: USB HID keyboard usage ID (same values as SDL_Scancode).
+void key(uint16_t hidUsage, bool down);
+
+}  // namespace rd::input

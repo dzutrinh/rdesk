@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.20)
+project(rdesk VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
+pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+find_package(SDL3 REQUIRED CONFIG)
+
+# ---- shared code (portable: Windows + macOS) ---------------------------------
+add_library(rdesk_common STATIC
+  src/common/net.cpp
+  src/common/jpeg.cpp
+  src/common/secure.cpp
+)
+target_include_directories(rdesk_common PUBLIC src)
+target_link_libraries(rdesk_common PUBLIC PkgConfig::TURBOJPEG PkgConfig::SODIUM)
+if(WIN32)
+  target_link_libraries(rdesk_common PUBLIC ws2_32)
+  target_compile_definitions(rdesk_common PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(rdesk_common PUBLIC -Wall -Wextra)
+endif()
+
+# ---- host: the machine being controlled --------------------------------------
+if(WIN32)
+  add_executable(rdesk-host
+    src/host/main.cpp
+    src/host/capture_win.cpp
+    src/host/input_win.cpp
+  )
+  target_link_libraries(rdesk-host PRIVATE rdesk_common d3d11 dxgi)
+elseif(APPLE)
+  message(STATUS "macOS host (ScreenCaptureKit + CGEvent) not implemented yet")
+endif()
+
+# ---- viewer: the machine doing the controlling -------------------------------
+add_executable(rdesk-viewer src/viewer/main.cpp)
+target_link_libraries(rdesk-viewer PRIVATE rdesk_common SDL3::SDL3)

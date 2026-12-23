@@ -1,0 +1,78 @@
+// Wire protocol shared by host and viewer.
+//
+// Handshake messages (Hello..Confirm, Reject) are sent in the clear as
+// [u32 type][u32 payload length][payload], little-endian. Everything after the
+// handshake goes through SecureChannel (common/secure.h), encrypted.
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace rd {
+
+constexpr uint16_t kDefaultPort     = 47800;
+constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
+constexpr uint32_t kProtocolVersion = 2;  // 2: SPAKE2 + encryption
+constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
+
+enum class Msg : uint32_t {
+  // Handshake (clear text; see common/secure.h)
+  Hello       = 1,   // viewer->host: u32 magic, u32 version
+  Reject      = 3,   // host->viewer: reason text
+  Challenge   = 4,   // host->viewer: salt, SPAKE2 S
+  Response    = 5,   // viewer->host: SPAKE2 T, confirmation, stream header
+  Confirm     = 6,   // host->viewer: confirmation, stream header
+
+  // Encrypted
+  Welcome     = 2,   // host->viewer: u32 width, u32 height
+
+  Frame       = 10,  // host->viewer: u32 width, u32 height, JPEG bytes
+
+  MouseMove   = 20,  // viewer->host: u16 x, u16 y (normalized 0..65535)
+  MouseButton = 21,  // viewer->host: u8 button (1=L 2=M 3=R 4=X1 5=X2), u8 down
+  MouseWheel  = 22,  // viewer->host: i16 dx, i16 dy (120 = one notch)
+  Key         = 23,  // viewer->host: u16 USB HID usage, u8 down
+};
+
+// Minimal little-endian serializer. (Both target platforms are little-endian.)
+class Writer {
+ public:
+  template <class T> Writer& put(T v) {
+    size_t n = buf_.size();
+    buf_.resize(n + sizeof(T));
+    std::memcpy(buf_.data() + n, &v, sizeof(T));
+    return *this;
+  }
+  Writer& bytes(const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    buf_.insert(buf_.end(), b, b + n);
+    return *this;
+  }
+  const std::vector<uint8_t>& data() const { return buf_; }
+
+ private:
+  std::vector<uint8_t> buf_;
+};
+
+class Reader {
+ public:
+  Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+  explicit Reader(const std::vector<uint8_t>& v) : Reader(v.data(), v.size()) {}
+
+  template <class T> bool get(T& v) {
+    if (n_ - pos_ < sizeof(T)) return false;
+    std::memcpy(&v, p_ + pos_, sizeof(T));
+    pos_ += sizeof(T);
+    return true;
+  }
+  const uint8_t* rest() const { return p_ + pos_; }
+  size_t remaining() const { return n_ - pos_; }
+
+ private:
+  const uint8_t* p_;
+  size_t n_;
+  size_t pos_ = 0;
+};
+
+}  // namespace rd

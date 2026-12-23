@@ -1,0 +1,89 @@
+# rdesk — notes for Claude
+
+A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now) in C++20.
+`README.md` covers usage, security and roadmap; this file covers what a coding session needs.
+
+## Status (2026-12-23)
+
+- **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
+  host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305.
+  Tested on one PC: password accept/reject, frame capture/stream, wire traffic is ciphertext.
+- **Not yet tested:** remote mouse/keyboard control between two machines.
+- **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
+
+## Layout
+
+| Path | Portable? | What |
+|---|---|---|
+| `src/common/protocol.h` | yes | Message types, `Writer`/`Reader` (little-endian) |
+| `src/common/net.*` | yes | TCP sockets, Winsock or BSD via `#ifdef _WIN32` |
+| `src/common/jpeg.*` | yes | libjpeg-turbo (tj3 API), BGRA in/out. Temporary codec |
+| `src/common/secure.*` | yes | SPAKE2 handshake + `SecureChannel` (libsodium) |
+| `src/host/capture.h` | yes | `ScreenCapture` interface: `create()`, `init()`, `grab()` |
+| `src/host/capture_win.cpp` | Windows | DXGI Desktop Duplication |
+| `src/host/input.h` | yes | `rd::input::mouseMove/mouseButton/mouseWheel/key` |
+| `src/host/input_win.cpp` | Windows | `SendInput`, HID usage → set-1 scan code table |
+| `src/host/main.cpp` | **mostly** | Host loop. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
+| `src/viewer/main.cpp` | yes | SDL3 window, sends input |
+
+## Build
+
+Windows (MSYS2 MinGW64 shell or with `C:\msys64\mingw64\bin` on PATH):
+```sh
+cmake -S . -B build -G Ninja && cmake --build build
+```
+
+macOS (Apple Clang, not GCC — ScreenCaptureKit needs Clang's blocks/ARC):
+```sh
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium
+cmake -S . -B build -G Ninja && cmake --build build
+```
+`CMakeLists.txt` currently only prints a message for `APPLE`; the host target must be added
+there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
+
+## Contracts the macOS host must keep (the Windows side depends on them)
+
+- **Protocol version 2** (`kProtocolVersion`). Don't change message layouts without bumping it
+  on both sides. Handshake and record format are documented at the top of `secure.h`.
+- **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
+  `kCVPixelFormatType_32BGRA` directly.
+- **Size:** capture in physical pixels (Retina: e.g. 2880×1800, not 1440×900). The viewer
+  adapts to whatever width/height each `Frame` carries.
+- **Mouse:** `mouseMove(nx, ny)` gets 0..65535 normalized over the captured display. Map to
+  that display's bounds in points (`CGDisplayBounds`) for `CGEventCreateMouseEvent`. Buttons:
+  1=left 2=middle 3=right 4/5=X1/X2. Send `kCGEventLeftMouseDragged` (etc.) while a button is
+  held, or drags won't work.
+- **Wheel:** 120 units per notch, +dy = up, +dx = right. Use
+  `CGEventCreateScrollWheelEvent` with line units (dy/120).
+- **Keys:** `key(hidUsage, down)` gets **USB HID usage IDs** (same numbers as `SDL_Scancode`).
+  Write a HID → macOS virtual keycode (`kVK_*`, Carbon `Events.h`) table, the counterpart of
+  `buildKeyTable()` in `input_win.cpp`. Modifiers 0xE0–0xE7: Ctrl/Shift/Alt(Option)/GUI(Cmd).
+  Set modifier flags on key events, or shortcuts like Cmd+C won't register.
+- `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
+  arrived; `out` must stay valid until the next `grab()`. ScreenCaptureKit is push-based:
+  keep the latest frame under a mutex + condition variable and copy it out in `grab()`.
+
+## macOS host: suggested steps
+
+1. `src/host/capture_mac.mm`: `SCShareableContent` → main display → `SCContentFilter` +
+   `SCStreamConfiguration` (BGRA, physical size, `minimumFrameInterval`, `showsCursor = NO`
+   to match Windows) → `SCStream` with an `SCStreamOutput` delegate.
+2. `src/host/input_mac.mm`: `CGEventPost(kCGHIDEventTap, ...)`.
+3. `host/main.cpp`: guard Windows-only bits with `#ifdef _WIN32`.
+4. CMake: `if(APPLE)` host target with frameworks ScreenCaptureKit, CoreGraphics,
+   CoreMedia, CoreVideo, Foundation, ApplicationServices; ARC (`-fobjc-arc`).
+5. Permissions: the host needs **Screen Recording** and **Accessibility** (System Settings →
+   Privacy & Security). Check with `CGPreflightScreenCaptureAccess()` /
+   `AXIsProcessTrusted()` and print a clear message instead of streaming black frames.
+   When run from Terminal, the permission is granted to the terminal app.
+6. Test: `rdesk-viewer 127.0.0.1 --password x --view-only --save first.jpg` on the Mac, then
+   Windows viewer → Mac host and Mac viewer → Windows host over the LAN.
+
+## Conventions
+
+- C++20, no exceptions in the hot path; functions report failure with `bool` or `Result`.
+- Platform code lives behind the interfaces in `capture.h` / `input.h`; keep `#ifdef`s out of
+  shared code where a separate file will do.
+- Testing on one machine: always pass `--view-only`, or injected input feeds back into itself.
+- `--save file.jpg` on the viewer saves the first frame and exits: use it for automated checks.
+- Don't weaken the handshake (e.g. sending the password, skipping confirmation MACs).

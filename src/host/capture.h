@@ -1,0 +1,32 @@
+// Platform-neutral screen capture interface.
+// Windows: DXGI Desktop Duplication (capture_win.cpp).
+// macOS:   ScreenCaptureKit (capture_mac.mm, to do).
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace rd {
+
+struct FrameView {
+  const uint8_t* bgra = nullptr;  // 32-bit BGRA pixels
+  int width = 0;
+  int height = 0;
+  int pitch = 0;  // bytes per row
+};
+
+class ScreenCapture {
+ public:
+  enum class Result { NewFrame, NoChange, Lost, Error };
+
+  static std::unique_ptr<ScreenCapture> create();  // primary display
+  virtual ~ScreenCapture() = default;
+
+  virtual bool init(std::string& err) = 0;
+  // Waits up to timeoutMs for a screen update. On NewFrame, `out` points at
+  // an internal buffer that stays valid until the next grab() call.
+  // Lost means the capture must be re-created (mode change, UAC, lock screen).
+  virtual Result grab(int timeoutMs, FrameView& out) = 0;
+};
+
+}  // namespace rd
