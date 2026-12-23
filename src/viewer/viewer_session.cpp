@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 #include "common/paths.h"
 
 #include "common/jpeg.h"
 #include "viewer/file_sender.h"
+#include "viewer/menu_keys.h"
 
 using Clock = std::chrono::steady_clock;
 
@@ -31,6 +33,7 @@ ViewerSession::ViewerSession(Log log) : log_(std::move(log)) { sdlEventType(); }
 
 ViewerSession::~ViewerSession() {
   disconnect();
+  keepCmdKeysFromMenu(nullptr);
   restoreLocalCursor();
   if (localCur_) SDL_DestroyCursor(localCur_);
   if (curTex_) SDL_DestroyTexture(curTex_);
@@ -67,6 +70,11 @@ void ViewerSession::setViewOnly(bool v) {
   viewOnly_ = v;
 }
 
+void ViewerSession::setSwapKeys(bool v) {
+  releaseInput();  // keys held now were pressed under the old rule
+  swapKeys_ = v;
+}
+
 void ViewerSession::sendFile(const std::string& utf8Path) {
   if (files_) files_->enqueue(utf8Path);
 }
@@ -99,6 +107,10 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
   remoteW_ = static_cast<int>(w);
   remoteH_ = static_cast<int>(h);
   codec_ = static_cast<Codec>(codecId);
+  const bool hostUsesCmd = features & kFeatureCmdKey;
+  const bool weUseCmd = std::strcmp(SDL_GetPlatform(), "macOS") == 0;
+  keysDiffer_ = hostUsesCmd != weUseCmd;
+  swapKeys_ = cfg.swapKeys;
 
   files_ = std::make_unique<FileSender>(*chan_, [this](const std::string& line) {
     if (log_) log_(line);
@@ -108,12 +120,15 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
     }
     post(kStatus);
   });
-  // Files on the clipboard, both ways, if the host allows file transfer.
-  const bool clipFilesOk = (features & kFeatureClipFiles) && (cfg.clipboard || !cfg.pullDir.empty());
+  // Files on the clipboard, both ways, if the host allows file transfer and this OS
+  // has them (--pull-dir works everywhere).
+  const bool hostAllows = features & kFeatureClipFiles;
+  if (hostAllows && cfg.clipboard) clipFiles_ = ClipFiles::create();
+  const bool clipFilesOk = clipFiles_ || (hostAllows && !cfg.pullDir.empty());
   clipXfer_ = std::make_unique<ClipTransfer>(*chan_, "host", clipFilesOk, log_);
   clipXfer_->setListHandler(
       [this](uint32_t id, const std::vector<ClipEntry>& entries) { onRemoteFiles(id, entries); });
-  if (clipFilesOk && cfg.clipboard && (clipFiles_ = ClipFiles::create())) {
+  if (clipFiles_) {
     ClipFiles::Callbacks cb;
     ClipTransfer* x = clipXfer_.get();
     cb.onCopy = [x](const std::vector<std::filesystem::path>& paths) { x->announce(paths); };
@@ -382,10 +397,25 @@ bool ViewerSession::toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const
   return true;
 }
 
+// The key to press on the host. Between a Mac and a PC, Cmd (the Windows key on a PC) and Ctrl
+// trade places, so that a shortcut typed the way this computer does it works on the other.
+uint16_t ViewerSession::remoteKey(int scancode) const {
+  if (keysDiffer_ && swapKeys_) {
+    switch (scancode) {
+      case SDL_SCANCODE_LCTRL: return SDL_SCANCODE_LGUI;
+      case SDL_SCANCODE_RCTRL: return SDL_SCANCODE_RGUI;
+      case SDL_SCANCODE_LGUI: return SDL_SCANCODE_LCTRL;
+      case SDL_SCANCODE_RGUI: return SDL_SCANCODE_RCTRL;
+      default: break;
+    }
+  }
+  return static_cast<uint16_t>(scancode);
+}
+
 void ViewerSession::releaseInput() {
   for (int sc : keysDown_) {
     Writer w;
-    w.put(static_cast<uint16_t>(sc)).put<uint8_t>(0);
+    w.put(remoteKey(sc)).put<uint8_t>(0);
     send(Msg::Key, w);
   }
   keysDown_.clear();
@@ -475,12 +505,12 @@ bool ViewerSession::handleEvent(const SDL_Event& ev, bool pointerAllowed, bool k
     }
     case SDL_EVENT_KEY_DOWN:
       if (!keyboardAllowed) return false;
-      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(1); send(Msg::Key, w); }
+      { Writer w; w.put(remoteKey(ev.key.scancode)).put<uint8_t>(1); send(Msg::Key, w); }
       keysDown_.insert(ev.key.scancode);
       return true;
     case SDL_EVENT_KEY_UP:
       if (!keysDown_.erase(ev.key.scancode)) return false;  // release only what we pressed
-      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(0); send(Msg::Key, w); }
+      { Writer w; w.put(remoteKey(ev.key.scancode)).put<uint8_t>(0); send(Msg::Key, w); }
       return true;
     default:
       return false;
@@ -553,7 +583,9 @@ bool ViewerSession::update(SDL_Renderer* r) {
     }
     if (localCur_) localCurScale_ = 0;  // rebuild the local cursor too
   }
-  applyLocalCursor();
+  SDL_Window* window = SDL_GetRenderWindow(r);
+  applyLocalCursor(SDL_GetWindowPixelDensity(window));
+  keepCmdKeysFromMenu(active_ && !viewOnly_ ? window : nullptr);
   return changed;
 }
 
@@ -569,7 +601,7 @@ void ViewerSession::restoreLocalCursor() {
   localMode_ = LocalCursor::None;
 }
 
-void ViewerSession::applyLocalCursor() {
+void ViewerSession::applyLocalCursor(float density) {
   if (!active_ || !pointerOver_ || viewOnly_ || uiCurPixels_.empty()) {
     restoreLocalCursor();
     return;
@@ -581,13 +613,19 @@ void ViewerSession::applyLocalCursor() {
   }
   const float scale = cursorScale();
   bool rebuilt = false;
-  if (!localCur_ || std::fabs(scale - localCurScale_) > 0.05f) {
+  if (!localCur_ || std::fabs(scale - localCurScale_) > 0.05f || density != localCurDensity_) {
     SDL_Surface* src = SDL_CreateSurfaceFrom(uiCurW_, uiCurH_, SDL_PIXELFORMAT_ARGB8888,
                                              uiCurPixels_.data(), uiCurW_ * 4);
     if (!src) return;
     const int w = std::max(1, int(std::lround(uiCurW_ * scale)));
     const int h = std::max(1, int(std::lround(uiCurH_ * scale)));
     SDL_Surface* scaled = (w == uiCurW_ && h == uiCurH_) ? src : SDL_ScaleSurface(src, w, h, SDL_SCALEMODE_LINEAR);
+    if (scaled && density > 1) {  // Retina: `scaled` sets the size, this version is the one shown
+      SDL_Surface* sharp = SDL_ScaleSurface(src, int(std::lround(w * density)), int(std::lround(h * density)),
+                                            SDL_SCALEMODE_LINEAR);
+      if (sharp) SDL_AddSurfaceAlternateImage(scaled, sharp);
+      SDL_DestroySurface(sharp);
+    }
     SDL_Cursor* c = scaled ? SDL_CreateColorCursor(scaled, std::min(w - 1, int(uiHotX_ * scale)),
                                                    std::min(h - 1, int(uiHotY_ * scale)))
                            : nullptr;
@@ -598,6 +636,7 @@ void ViewerSession::applyLocalCursor() {
     if (localCur_) SDL_DestroyCursor(localCur_);
     localCur_ = c;
     localCurScale_ = scale;
+    localCurDensity_ = density;
     rebuilt = true;
   }
   if (localMode_ != LocalCursor::Custom || rebuilt) {

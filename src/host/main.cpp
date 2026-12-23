@@ -1,6 +1,8 @@
 // rdesk-host: shares this machine's primary screen and accepts remote input.
 // Command-line front end for HostServer (the rdesk GUI app uses it too).
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -22,7 +24,8 @@ void usage() {
       "                  [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 1-100]\n"
       "  If --password is omitted, a random 8-character one is generated and printed.\n"
       "  --encoder forces an FFmpeg H.264 encoder (h264_nvenc, h264_qsv, h264_amf,\n"
-      "  h264_mf, libx264); by default the first one that works is used.\n"
+      "  h264_mf, libx264; on macOS h264_videotoolbox, libx264); by default the first\n"
+      "  one that works is used.\n"
       "  --quality applies to --codec jpeg only.\n"
       "  Files dropped on the viewer are saved to --files-dir (default: Downloads/rdesk).\n");
 }
@@ -59,8 +62,10 @@ int main(int argc, char** argv) {
   if (!netInit()) { std::fprintf(stderr, "network init failed\n"); return 1; }
   if (cfg.password.empty()) cfg.password = randomPassword();
 
+#ifdef _WIN32
   // Work in physical pixels so capture size and mouse mapping agree.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
   setvbuf(stdout, nullptr, _IONBF, 0);
 
   HostServer server([](const std::string& line) { std::printf("%s\n", line.c_str()); });

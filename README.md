@@ -1,20 +1,20 @@
 # rdesk — remote desktop prototype
 
-A cross-platform remote-desktop tool (Windows first, macOS next).
+A cross-platform remote-desktop tool for Windows and macOS.
 
-**Current state:** LAN-only, encrypted. The host captures the primary screen with DXGI
-Desktop Duplication, encodes it as H.264 (FFmpeg, hardware encoder when available),
-and streams it over TCP. Clipboard text syncs both ways, and files dropped on the viewer
-window are sent to the host.
-The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
-injects with `SendInput`.
+**Current state:** LAN-only, encrypted. The host captures the primary screen (DXGI Desktop
+Duplication on Windows, ScreenCaptureKit on macOS), encodes it as H.264 (FFmpeg, hardware
+encoder when available), and streams it over TCP. Clipboard text syncs both ways, and files
+dropped on the viewer window are sent to the host.
+The viewer (SDL3) displays the stream and sends mouse/keyboard input back, which the host
+injects with `SendInput` or Quartz events.
 
 **Files** go both ways. Drop files on the viewer window (or use *Send files...*) to send
 them to the host's `Downloads\rdesk`. Or simply **copy files in Explorer on one side and
 paste them on the other** (folders too): copying only announces names and sizes; the data
 is pulled when you paste, with Explorer's usual progress dialog. Both need the host's
 *Allow file transfer* (and clipboard) option; the host logs every file that leaves it.
-Copy and paste of files works on Windows for now.
+Copy and paste of files needs Windows on both sides for now.
 
 The remote mouse pointer isn't part of the video: the host sends its position and shape
 separately. In view-only mode the viewer draws it where it is on the remote screen; while
@@ -51,8 +51,15 @@ cmake --build build
 ```
 
 The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg,
-libsodium and FFmpeg DLLs). On macOS:
-`brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg`.
+libsodium and FFmpeg DLLs).
+
+## Build (macOS 12.3 or later, Apple Clang)
+
+```sh
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
+cmake -S . -B build -G Ninja
+cmake --build build
+```
 
 ## Run
 
@@ -63,14 +70,13 @@ One window with two panels:
 - **Allow remote control of this computer:** choose a password (a random one is suggested),
   what the other side may do (control, clipboard, files), then *Start sharing*. It shows the
   address and password to give out, who is connected, live stats, a *Disconnect them* button,
-  and where received files go (`Downloads\rdesk`, with an *Open* button).
+  and where received files go (`rdesk` in your Downloads folder, with an *Open* button).
 - **Control a remote computer:** address (`192.168.1.20` or `host:port`), password, *Connect*.
   The remote screen then fills the window under a toolbar: *Disconnect*, *View only*,
   *Send files...*, *Full screen*, and live fps/bitrate. Dropping files on the window sends them.
 
 Recent addresses and options are kept in `%APPDATA%\rdesk\rdesk\settings.ini`
 (`~/Library/Application Support/rdesk/rdesk` on macOS). Passwords are never saved.
-Hosting is Windows-only until the macOS host exists; the viewer panel works on both.
 
 ### Command line
 
@@ -91,12 +97,27 @@ about 9 Mbit/s for 2560×1600 at 30 fps. If no H.264 encoder works, it falls bac
 If `--password` is omitted a random 8-character one is printed. Windows Firewall asks
 once whether to allow `rdesk-host` on the network; allow **private** networks only.
 
+To share a Mac's screen, with `rdesk` or `rdesk-host`, the app you start it from (for example
+Terminal) needs two permissions under System Settings > Privacy & Security: **Screen & System
+Audio Recording**, and **Accessibility** for remote input (not needed when sharing view-only).
+macOS asks the first time. Turn them on, quit and reopen that app, then share again. A
+terminal built into another app, such as an editor, needs them for that app, not for Terminal.
+macOS may also ask whether that app may open your Downloads folder, where received files are
+saved.
+
 On the controlling machine:
 
 ```
 rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
-             [--seconds N] [--save last.jpg] [--send FILE]...
+             [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...
 ```
+
+**Keys:** shortcuts work as on the computer you're sitting at. When only one of the two is a
+Mac, Cmd and Ctrl trade places: Cmd+C on the Mac copies on the PC, Ctrl+C on the PC copies on
+the Mac. To send the keys as they are, for example Ctrl+C to the Mac's Terminal, untick *Swap
+Cmd/Ctrl* in the toolbar (`--no-swap-keys`); Cmd is then the Windows key. While a Mac controls
+another computer, Cmd+Q, Cmd+W, Cmd+M and Cmd+H go there too, instead of quitting, closing,
+minimizing or hiding the viewer.
 
 **Clipboard:** copied text (UTF-8, up to 8 MiB) syncs in both directions while connected;
 what was on either clipboard before connecting isn't sent. `--no-clipboard` on either side
@@ -131,13 +152,15 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/common/jpeg.*` | JPEG codec (temporary) |
 | `src/common/secure.*` | SPAKE2 handshake + encrypted channel |
 | `src/common/video.*` | H.264 encoder (auto-picks hardware) + decoder, via FFmpeg |
-| `src/host/capture.h`, `capture_win.cpp` | Screen capture interface + DXGI impl |
-| `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
-| `src/host/clipboard.h`, `clipboard_win.cpp` | Clipboard interface + Windows listener impl |
+| `src/host/capture.h`, `capture_win.cpp`, `capture_mac.mm` | Screen capture interface, DXGI and ScreenCaptureKit |
+| `src/host/input.h`, `input_win.cpp`, `input_mac.mm` | Input injection interface, SendInput and CGEvent |
+| `src/host/clipboard.h`, `clipboard_win.cpp`, `clipboard_mac.mm` | Clipboard interface, Windows listener and NSPasteboard polling |
+| `src/host/permission_mac.h` | Names the app that needs the macOS permissions |
 | `src/host/file_receiver.*` | Receives dropped files (portable) |
 | `src/common/clip_transfer.*` | Files on the clipboard: announce lists, pull on paste (portable) |
 | `src/common/clipfiles_win.cpp` | Detects copied files; offers the peer's as virtual files (OLE) |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
+| `src/viewer/menu_keys*` | Keeps Cmd+Q, Cmd+W... from the viewer's own menu (macOS) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
 | `src/host/host_server.*` | Host session (accept, auth, stream, input, clipboard, files) as a class |
 | `src/host/main.cpp` | `rdesk-host` CLI on top of `HostServer` |
@@ -145,24 +168,24 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/viewer/main.cpp` | `rdesk-viewer` CLI on top of `ViewerSession` |
 | `src/app/main.cpp` | `rdesk` GUI app (Dear ImGui, fetched by CMake) |
 
-Keys travel as USB HID usage codes, so a macOS host only needs its own HID→keycode
-table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm`
-(CGEvent).
+Keys travel as USB HID usage codes; each host maps them to its own key codes. The viewer swaps
+Cmd and Ctrl before sending, if the host says it is a Mac and the viewer isn't, or the reverse.
 
 ## Known limitations
 
 - Primary monitor only.
 - H.264 decoding is in software (fine up to ~4K); no hardware decode yet.
 - No NAT traversal: host must be reachable directly by IP.
-- UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
-- System shortcuts (Alt+Tab, Win key) are handled by the viewer's OS.
+- Windows: UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
+- System shortcuts (Alt+Tab and the Win key; Cmd+Tab and Cmd+Space on a Mac) are handled by the
+  viewer's OS.
 
 ## Roadmap
 
 1. ~~LAN prototype: capture, JPEG, TCP, input~~
 2. ~~Encryption and password authentication (SPAKE2 + XChaCha20-Poly1305)~~
 3. ~~H.264 via FFmpeg (NVENC / QSV / AMF / Media Foundation / VideoToolbox / x264)~~
-4. macOS host (ScreenCaptureKit, CGEvent, permissions)
+4. ~~macOS host (ScreenCaptureKit, CGEvent, permissions)~~
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. ~~Clipboard text sync~~
 7. ~~File transfer, viewer → host (drag and drop)~~

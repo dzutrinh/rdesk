@@ -130,6 +130,8 @@ bool H264Encoder::tryOpen(const char* encoderName, const EncoderConfig& cfg) {
   ctx_->framerate = AVRational{fps, 1};
   ctx_->gop_size = fps * 10;  // periodic IDR every 10 s; more on request
   ctx_->max_b_frames = 0;     // B-frames add a frame of latency each
+  // Without this, FFmpeg returns each VideoToolbox picture only with the next one.
+  if (std::strcmp(encoderName, "h264_videotoolbox") == 0) ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
   ctx_->bit_rate = int64_t(bitrateKbps_) * 1000;
   ctx_->rc_max_rate = ctx_->bit_rate;
   ctx_->rc_buffer_size = static_cast<int>(ctx_->bit_rate);  // 1 s: room for big screen changes

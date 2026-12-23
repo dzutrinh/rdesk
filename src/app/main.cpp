@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "common/clipfiles.h"
 #include "common/net.h"
 #include "common/paths.h"
 #include "common/secure.h"
@@ -61,7 +62,7 @@ struct Settings {
   uint16_t hostPort = kDefaultPort;
   bool hostAllowControl = true, hostClipboard = true, hostFiles = true;
   std::string filesDir;  // empty = Downloads/rdesk
-  bool viewOnly = false, viewerClipboard = true;
+  bool viewOnly = false, viewerClipboard = true, swapKeys = true;
 };
 
 std::filesystem::path settingsPath() {
@@ -86,6 +87,7 @@ void loadSettings(Settings& s) {
     else if (k == "files_dir") s.filesDir = v;
     else if (k == "view_only") s.viewOnly = v == "1";
     else if (k == "viewer_clipboard") s.viewerClipboard = v == "1";
+    else if (k == "swap_keys") s.swapKeys = v == "1";
   }
   if (s.hostPort == 0) s.hostPort = kDefaultPort;
 }
@@ -99,7 +101,8 @@ void saveSettings(const Settings& s) {
       << "host_files=" << s.hostFiles << "\n"
       << "files_dir=" << s.filesDir << "\n"
       << "view_only=" << s.viewOnly << "\n"
-      << "viewer_clipboard=" << s.viewerClipboard << "\n";
+      << "viewer_clipboard=" << s.viewerClipboard << "\n"
+      << "swap_keys=" << s.swapKeys << "\n";
 }
 
 // "host", "host:port" -> host, port
@@ -123,7 +126,7 @@ bool parseAddress(const std::string& in, std::string& host, uint16_t& port) {
 void openFolder(const std::string& utf8Path) {
   std::error_code ec;
   std::filesystem::create_directories(pathFromUtf8(utf8Path), ec);
-  std::string url = "file:///" + utf8Path;
+  std::string url = (utf8Path.starts_with('/') ? "file://" : "file:///") + utf8Path;  // C:\... or /...
   for (char& c : url)
     if (c == '\\') c = '/';
   SDL_OpenURL(url.c_str());
@@ -253,6 +256,7 @@ int main(int, char**) {
     cfg.password = viewerPassword;
     cfg.viewOnly = settings.viewOnly;
     cfg.clipboard = settings.viewerClipboard;
+    cfg.swapKeys = settings.swapKeys;
     connectError.clear();
     endMessage.clear();
     connectedTo = address;
@@ -345,6 +349,15 @@ int main(int, char**) {
         ImGui::SameLine();
         bool vo = session->viewOnly();
         if (ImGui::Checkbox("View only", &vo)) session->setViewOnly(vo);
+        if (session->keysDiffer() && !vo) {  // one of the two computers is a Mac
+          ImGui::SameLine();
+          if (ImGui::Checkbox("Swap Cmd/Ctrl", &settings.swapKeys)) {
+            session->setSwapKeys(settings.swapKeys);
+            saveSettings(settings);
+          }
+          ImGui::SetItemTooltip("On: shortcuts work as on this computer.\n"
+                                "Off: Ctrl stays Ctrl, and Cmd is the Windows key.");
+        }
         ImGui::SameLine();
         if (ImGui::Button("Send files...")) SDL_ShowOpenFileDialog(onFilesPicked, &picked, window, nullptr, 0, nullptr, true);
         ImGui::SameLine();
@@ -400,7 +413,9 @@ int main(int, char**) {
           ImGui::InputInt("Port", &hostPort);
           ImGui::Checkbox("Let them control the mouse and keyboard", &settings.hostAllowControl);
           ImGui::Checkbox("Sync clipboard", &settings.hostClipboard);
-          ImGui::Checkbox("Allow file transfer (drop, copy and paste)", &settings.hostFiles);
+          static const bool canPasteFiles = ClipFiles::create() != nullptr;  // not on every OS yet
+          ImGui::Checkbox(canPasteFiles ? "Allow file transfer (drop, copy and paste)"
+                                        : "Allow file transfer (dropped files)", &settings.hostFiles);
           ImGui::Spacing();
           if (ImGui::Button("Start sharing", ImVec2(200 * uiScale, 0))) {
             HostConfig cfg;
@@ -419,7 +434,11 @@ int main(int, char**) {
               saveSettings(settings);
             }
           }
-          if (!hostError.empty()) ImGui::TextColored(kRed, "%s", hostError.c_str());
+          if (!hostError.empty()) {  // can be several long lines (macOS permissions)
+            ImGui::PushStyleColor(ImGuiCol_Text, kRed);
+            ImGui::TextWrapped("%s", hostError.c_str());
+            ImGui::PopStyleColor();
+          }
         } else {
           std::string addr = localIp.empty() ? "(no network)" : localIp;
           if (hostPort != kDefaultPort) addr += ":" + std::to_string(hostPort);

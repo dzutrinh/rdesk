@@ -52,7 +52,8 @@ class HostServer {
   HostServer(const HostServer&) = delete;
   HostServer& operator=(const HostServer&) = delete;
 
-  // Binds the port and starts accepting. Fails if already running.
+  // Binds the port and starts accepting. Fails if already running, or if the OS
+  // doesn't let this process capture the screen (`err` then says what to do).
   bool start(const HostConfig& cfg, std::string& err);
   void stop();        // ends any session and stops listening; blocks briefly
   void disconnect();  // ends the current session but keeps listening
@@ -61,6 +62,7 @@ class HostServer {
 
  private:
   void acceptLoop();
+  void openFilesFolder();
   void serveViewer(Socket& sock);
   void logf(const char* fmt, ...);
   void setStatus(const std::function<void(HostStatus&)>& f);

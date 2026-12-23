@@ -69,12 +69,41 @@ if(WIN32)
   add_executable(rdesk-host src/host/main.cpp)
   target_link_libraries(rdesk-host PRIVATE rdesk_host)
 elseif(APPLE)
-  message(STATUS "macOS host (ScreenCaptureKit + CGEvent) not implemented yet")
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  add_library(rdesk_host STATIC
+    src/host/host_server.cpp
+    src/host/capture_mac.mm
+    src/host/input_mac.mm
+    src/host/clipboard_mac.mm
+  )
+  target_compile_options(rdesk_host PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk_host PUBLIC rdesk_common
+    "-framework ScreenCaptureKit"
+    "-framework CoreGraphics"
+    "-framework CoreMedia"
+    "-framework CoreVideo"
+    "-framework Foundation"
+    "-framework ApplicationServices"
+    "-framework AppKit"
+    "-framework Carbon"
+    "-framework IOKit"
+  )
+  add_executable(rdesk-host src/host/main.cpp)
+  target_link_libraries(rdesk-host PRIVATE rdesk_host)
 endif()
 
 # ---- viewer: the machine doing the controlling -------------------------------
 add_library(rdesk_viewer STATIC src/viewer/viewer_session.cpp src/viewer/file_sender.cpp)
 target_link_libraries(rdesk_viewer PUBLIC rdesk_common SDL3::SDL3)
+if(APPLE)
+  target_sources(rdesk_viewer PRIVATE src/viewer/menu_keys_mac.mm)
+  target_compile_options(rdesk_viewer PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk_viewer PUBLIC "-framework AppKit")
+else()
+  target_sources(rdesk_viewer PRIVATE src/viewer/menu_keys_none.cpp)
+endif()
 add_executable(rdesk-viewer src/viewer/main.cpp)
 target_link_libraries(rdesk-viewer PRIVATE rdesk_viewer)
 

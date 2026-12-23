@@ -1,9 +1,12 @@
 #include "host/host_server.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "common/clip_transfer.h"
@@ -26,6 +29,10 @@ std::string randomPassword() {
   std::string pw;
   for (int i = 0; i < 8; ++i) pw += alphabet[randombytes_uniform(sizeof alphabet - 1)];
   return pw;
+}
+
+static std::filesystem::path filesFolder(const HostConfig& cfg) {
+  return cfg.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(cfg.filesDir);
 }
 
 HostServer::HostServer(Log log) : log_(std::move(log)) {}
@@ -58,6 +65,11 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
   cfg_.fps = cfg.fps < 1 ? 1 : cfg.fps > 60 ? 60 : cfg.fps;
   if (cfg_.quality < 1 || cfg_.quality > 100) cfg_.quality = 70;
 
+  // Report everything that is missing in one go.
+  std::string inputErr;
+  if (!cfg_.viewOnly && !input::checkAccess(inputErr)) logf("%s", inputErr.c_str());
+  if (!ScreenCapture::checkAccess(err)) return false;
+
   // Derive the password secret once, with a fresh salt per start.
   uint8_t salt[kSaltBytes];
   randombytes_buf(salt, sizeof salt);
@@ -69,8 +81,7 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
   if (!listener_.valid()) return false;
 
   failures_ = 0;
-  std::filesystem::path filesDir =
-      cfg_.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(cfg_.filesDir);
+  std::filesystem::path filesDir = filesFolder(cfg_);
   setStatus([&](HostStatus& s) {
     s = HostStatus{};
     s.state = HostStatus::State::Listening;
@@ -100,7 +111,19 @@ void HostServer::disconnect() {
   if (session_) session_->shutdown();
 }
 
+// macOS asks the user before a program may open Downloads, and the program waits for
+// the answer. That has to happen before a viewer is let in: during a transfer it would
+// block the viewer's mouse and keyboard, so a remote user could never click "Allow".
+void HostServer::openFilesFolder() {
+  std::error_code ec;
+  std::filesystem::path p = std::filesystem::absolute(filesFolder(cfg_), ec);
+  while (!std::filesystem::exists(p, ec) && p.has_relative_path()) p = p.parent_path();
+  std::filesystem::directory_iterator contents(p, ec);
+  if (ec) logf("files from the viewer can't be saved: no access to %s", pathToUtf8(p).c_str());
+}
+
 void HostServer::acceptLoop() {
+  if (cfg_.files && !cfg_.viewOnly) openFilesFolder();
   while (running_) {
     if (!listener_.waitReadable(200)) continue;  // poll so stop() is noticed
     std::string peer;
@@ -133,6 +156,8 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wa
                const std::function<void(const char*, size_t)>& note) {
   Msg type;
   std::vector<uint8_t> p;
+  std::set<uint16_t> keysDown;
+  std::set<uint8_t> buttonsDown;
   while (alive && s.recvMessage(type, p)) {
     if (type == Msg::KeyframeRequest) { wantKey = true; continue; }
     if (files.handle(type, p)) continue;     // refuses by itself when disabled
@@ -156,7 +181,10 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wa
       }
       case Msg::MouseButton: {
         uint8_t b, down;
-        if (r.get(b) && r.get(down)) input::mouseButton(b, down != 0);
+        if (r.get(b) && r.get(down)) {
+          input::mouseButton(b, down != 0);
+          if (down) buttonsDown.insert(b); else buttonsDown.erase(b);
+        }
         break;
       }
       case Msg::MouseWheel: {
@@ -167,12 +195,19 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wa
       case Msg::Key: {
         uint16_t usage;
         uint8_t down;
-        if (r.get(usage) && r.get(down)) input::key(usage, down != 0);
+        if (r.get(usage) && r.get(down)) {
+          input::key(usage, down != 0);
+          if (down) keysDown.insert(usage); else keysDown.erase(usage);
+        }
         break;
       }
       default: break;  // ignore unknown messages
     }
   }
+  // A viewer that quits or loses its connection never sends the key-up. Release
+  // whatever it still holds, or this machine is left with a stuck key.
+  for (uint16_t usage : keysDown) input::key(usage, false);
+  for (uint8_t b : buttonsDown) input::mouseButton(b, false);
   alive = false;
 }
 
@@ -242,11 +277,16 @@ void HostServer::serveViewer(Socket& sock) {
     codec = Codec::Jpeg;
   }
 
-  // Files on the clipboard need both the clipboard and file transfer allowed.
-  const bool clipFilesOk = cfg_.clipboard && cfg_.files && !cfg_.viewOnly;
+  // Files on the clipboard need both the clipboard and file transfer allowed. Where the
+  // OS part doesn't exist yet, the viewer is told so and doesn't offer its files.
+  std::unique_ptr<ClipFiles> clipFiles;
+  if (cfg_.clipboard && cfg_.files && !cfg_.viewOnly) clipFiles = ClipFiles::create();
+  const bool clipFilesOk = clipFiles != nullptr;
+  uint32_t features = 0;
+  if (clipFilesOk) features |= kFeatureClipFiles;
+  if (input::shortcutsUseCmd()) features |= kFeatureCmdKey;
   Writer w;
-  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec))
-      .put<uint32_t>(clipFilesOk ? kFeatureClipFiles : 0);
+  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec)).put(features);
   if (!s.sendMessage(Msg::Welcome, w.data())) return;
 
   char video[128];
@@ -284,17 +324,14 @@ void HostServer::serveViewer(Socket& sock) {
     }
   }
 
-  std::filesystem::path filesDir =
-      cfg_.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(cfg_.filesDir);
-  FileReceiver files(s, filesDir, cfg_.files && !cfg_.viewOnly,
+  FileReceiver files(s, filesFolder(cfg_), cfg_.files && !cfg_.viewOnly,
                      cfg_.viewOnly ? "host is view-only" : "host doesn't accept files",
                      [this](const std::string& line) { logf("%s", line.c_str()); });
 
   // Files copied on either side can be pasted on the other (pulled on paste).
   auto logLine = [this](const std::string& line) { logf("%s", line.c_str()); };
   ClipTransfer clipXfer(s, "viewer", clipFilesOk, logLine);
-  std::unique_ptr<ClipFiles> clipFiles;
-  if (clipFilesOk && (clipFiles = ClipFiles::create())) {
+  if (clipFiles) {
     ClipFiles::Callbacks cb;
     cb.onCopy = [&clipXfer](const std::vector<std::filesystem::path>& paths) { clipXfer.announce(paths); };
     cb.open = clipXfer.opener();
@@ -320,7 +357,7 @@ void HostServer::serveViewer(Socket& sock) {
   constexpr int kRefreshFrames = 4;
   const auto interval = std::chrono::microseconds(1000000 / cfg_.fps);
   const int timeoutMs = static_cast<int>(1000 / cfg_.fps);
-  auto lastSent = Clock::now() - interval;
+  auto lastSent = Clock::now(), nextSend = lastSent;
   uint32_t sentCursorPos = 0, sentCursorShape = 0;  // serials last sent
   bool haveFrame = true;  // fv points at a valid image
   bool dirty = true;      // fv holds a change not yet sent
@@ -334,7 +371,7 @@ void HostServer::serveViewer(Socket& sock) {
     auto now = Clock::now();
     bool keyRequested = codec == Codec::H264 && wantKey.load();
     bool refresh = refreshLeft > 0 && now - lastSent >= interval * 3;
-    if (haveFrame && (dirty || keyRequested || refresh) && now - lastSent >= interval) {
+    if (haveFrame && (dirty || keyRequested || refresh) && now >= nextSend) {
       msg.clear();
       Writer hdr;
       if (codec == Codec::H264) {
@@ -364,6 +401,9 @@ void HostServer::serveViewer(Socket& sock) {
         if (!s.sendMessage(Msg::Frame, msg)) break;
       }
       lastSent = now;
+      // Count from when this frame was due. Screen updates come at fixed times, so
+      // counting from now would skip one whenever a frame is a little late.
+      nextSend = std::max(nextSend + interval, now);
       dirty = false;
       ++frames;
       ++logFrames;
@@ -385,6 +425,10 @@ void HostServer::serveViewer(Socket& sock) {
         sentCursorPos = sentCursorShape = 0;  // a new capture counts from 0 again
         cap = openCapture();
         if (!cap) alive = false;
+        break;
+      case ScreenCapture::Result::Stopped:
+        logf("screen sharing was stopped on this machine");
+        alive = false;
         break;
     }
 

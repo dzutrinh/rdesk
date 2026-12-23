@@ -68,6 +68,7 @@ enum class Msg : uint32_t {
 constexpr int kMaxCursorSize = 256;  // pixels, each side
 
 constexpr uint32_t kFeatureClipFiles = 1;  // Welcome: host allows files on the clipboard
+constexpr uint32_t kFeatureCmdKey = 2;     // Welcome: the host is a Mac, its shortcuts use Cmd
 constexpr uint32_t kMaxClipEntries = 20000;  // files + folders in one ClipFiles list
 
 enum class FileStatus : uint8_t {

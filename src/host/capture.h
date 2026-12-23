@@ -1,6 +1,6 @@
 // Platform-neutral screen capture interface.
 // Windows: DXGI Desktop Duplication (capture_win.cpp).
-// macOS:   ScreenCaptureKit (capture_mac.mm, to do).
+// macOS:   ScreenCaptureKit (capture_mac.mm).
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -37,9 +37,12 @@ struct CursorState {
 
 class ScreenCapture {
  public:
-  enum class Result { NewFrame, NoChange, Lost, Error };
+  enum class Result { NewFrame, NoChange, Lost, Error, Stopped };
 
   static std::unique_ptr<ScreenCapture> create();  // primary display
+  // Whether the OS lets this process capture the screen. If not, `err` tells
+  // the user what to do. Call once at startup.
+  static bool checkAccess(std::string& err);
   virtual ~ScreenCapture() = default;
 
   virtual bool init(std::string& err) = 0;
@@ -47,6 +50,7 @@ class ScreenCapture {
   // an internal buffer that stays valid until a later grab() returns NewFrame
   // or Lost: the host re-encodes the last image while the screen is idle.
   // Lost means the capture must be re-created (mode change, UAC, lock screen).
+  // Stopped means the user of this machine ended the sharing (macOS menu bar).
   virtual Result grab(int timeoutMs, FrameView& out) = 0;
   // Pointer state, updated by grab() (pointer-only changes return NoChange).
   virtual const CursorState& cursor() const = 0;

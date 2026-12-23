@@ -34,6 +34,7 @@ struct ViewerConfig {
   std::string password;
   bool viewOnly = false;   // don't send mouse/keyboard
   bool clipboard = true;   // sync clipboard text
+  bool swapKeys = true;    // Cmd <-> Ctrl, when only one of the two computers is a Mac
   bool logStats = false;   // log fps/bitrate/decode time every 5 s
   std::string pullDir;     // if set, save files copied on the host here (scripts, tests)
 };
@@ -68,6 +69,10 @@ class ViewerSession {
   std::string statusLine() const;  // latest file-transfer status
   void setViewOnly(bool v);
   bool viewOnly() const { return viewOnly_; }
+  // Only one of the two computers is a Mac, so Cmd and Ctrl can trade places.
+  bool keysDiffer() const { return keysDiffer_; }
+  void setSwapKeys(bool v);  // UI thread
+  bool swapKeys() const { return swapKeys_; }
   void sendFile(const std::string& utf8Path);
 
   // ---- UI thread ----
@@ -93,8 +98,9 @@ class ViewerSession {
   void post(Sint32 code);
   void send(Msg m, const Writer& w);
   bool toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const;
+  uint16_t remoteKey(int scancode) const;
   float cursorScale() const;
-  void applyLocalCursor();
+  void applyLocalCursor(float density);  // window pixels per unit: 2 on Retina, 1 on Windows
   void restoreLocalCursor();
 
   Log log_;
@@ -112,6 +118,7 @@ class ViewerSession {
   std::atomic<bool> closing_{false};
   int remoteW_ = 0, remoteH_ = 0;
   Codec codec_ = Codec::H264;
+  bool keysDiffer_ = false, swapKeys_ = true;
 
   mutable std::mutex mu_;  // guards everything below
   bool isYuv_ = false, fresh_ = false;
@@ -140,7 +147,7 @@ class ViewerSession {
   enum class LocalCursor { None, Custom, Hidden };
   SDL_Texture* curTex_ = nullptr;
   SDL_Cursor* localCur_ = nullptr;
-  float localCurScale_ = 0;
+  float localCurScale_ = 0, localCurDensity_ = 0;
   LocalCursor localMode_ = LocalCursor::None;
   bool pointerOver_ = false;
   bool uiCurVisible_ = false;

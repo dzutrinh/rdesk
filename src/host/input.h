@@ -1,9 +1,17 @@
 // Platform-neutral input injection.
-// Windows: SendInput (input_win.cpp). macOS: CGEvent (input_mac.mm, to do).
+// Windows: SendInput (input_win.cpp). macOS: CGEvent (input_mac.mm).
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace rd::input {
+
+// Whether the OS lets this process inject input. If not, `err` tells the user
+// what to do. Call once at startup.
+bool checkAccess(std::string& err);
+
+// True on macOS: shortcuts use Cmd there, not Ctrl. The viewer swaps the two if its OS differs.
+bool shortcutsUseCmd();
 
 // Normalized coordinates on the captured (primary) display: 0..65535.
 void mouseMove(uint16_t nx, uint16_t ny);

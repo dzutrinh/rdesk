@@ -1,6 +1,6 @@
 // Platform-neutral clipboard access for the host.
 // Windows: clipboard listener window (clipboard_win.cpp).
-// macOS:   NSPasteboard changeCount polling (clipboard_mac.mm, to do).
+// macOS:   NSPasteboard changeCount polling (clipboard_mac.mm).
 #pragma once
 #include <functional>
 #include <memory>
