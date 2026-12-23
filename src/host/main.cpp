@@ -15,6 +15,8 @@
 #include "common/video.h"
 #include "host/capture.h"
 #include "host/clipboard.h"
+#include "host/file_receiver.h"
+#include "common/paths.h"
 #include "host/input.h"
 
 using namespace rd;
@@ -32,16 +34,20 @@ struct Options {
   std::string encoder;    // H.264; empty = best available
   bool viewOnly = false;  // ignore remote input
   bool clipboard = true;  // sync clipboard text with the viewer
+  bool files = true;      // accept files dropped on the viewer
+  std::string filesDir;   // UTF-8; empty = ~/Downloads/rdesk
 };
 
 void usage() {
   std::printf(
       "usage: rdesk-host [--port N] [--password P] [--fps N] [--view-only] [--no-clipboard]\n"
+      "                  [--no-files] [--files-dir DIR]\n"
       "                  [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 1-100]\n"
       "  If --password is omitted, a random 8-character one is generated and printed.\n"
       "  --encoder forces an FFmpeg H.264 encoder (h264_nvenc, h264_qsv, h264_amf,\n"
       "  h264_mf, libx264); by default the first one that works is used.\n"
-      "  --quality applies to --codec jpeg only.\n");
+      "  --quality applies to --codec jpeg only.\n"
+      "  Files dropped on the viewer are saved to --files-dir (default: Downloads/rdesk).\n");
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
@@ -55,6 +61,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--quality" && (v = next())) o.quality = std::atoi(v);
     else if (a == "--view-only") o.viewOnly = true;
     else if (a == "--no-clipboard") o.clipboard = false;
+    else if (a == "--no-files") o.files = false;
+    else if (a == "--files-dir" && (v = next())) o.filesDir = v;
     else if (a == "--bitrate" && (v = next())) o.bitrateKbps = std::atoi(v);
     else if (a == "--encoder" && (v = next())) o.encoder = v;
     else if (a == "--codec" && (v = next()) && (std::string(v) == "h264" || std::string(v) == "jpeg"))
@@ -80,11 +88,12 @@ std::string randomPassword() {
 int gFailures = 0;
 
 void inputLoop(SecureChannel& s, std::atomic<bool>& running, std::atomic<bool>& wantKey,
-               Clipboard* clipboard, bool viewOnly) {
+               Clipboard* clipboard, FileReceiver& files, bool viewOnly) {
   Msg type;
   std::vector<uint8_t> p;
   while (running && s.recvMessage(type, p)) {
     if (type == Msg::KeyframeRequest) { wantKey = true; continue; }
+    if (files.handle(type, p)) continue;  // refuses by itself when disabled
     if (viewOnly) continue;
     Reader r(p);
     switch (type) {
@@ -213,8 +222,13 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
     }
   }
 
+  std::filesystem::path filesDir =
+      opt.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(opt.filesDir);
+  FileReceiver files(s, filesDir, opt.files && !opt.viewOnly,
+                     opt.viewOnly ? "host is view-only" : "host doesn't accept files");
+
   std::thread inputThread(inputLoop, std::ref(s), std::ref(running), std::ref(wantKey),
-                          clipboard.get(), opt.viewOnly);
+                          clipboard.get(), std::ref(files), opt.viewOnly);
 
   // After the screen stops changing, H.264 re-encodes the last image a few
   // times so a blurry frame from a big change sharpens up.

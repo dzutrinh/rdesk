@@ -13,7 +13,7 @@ namespace rd {
 
 constexpr uint16_t kDefaultPort     = 47800;
 constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
-constexpr uint32_t kProtocolVersion = 3;  // 2: SPAKE2 + encryption, 3: H.264
+constexpr uint32_t kProtocolVersion = 4;  // 2: SPAKE2 + encryption, 3: H.264, 4: files
 constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
 
 enum class Msg : uint32_t {
@@ -39,7 +39,23 @@ enum class Msg : uint32_t {
 
   Clipboard   = 30,  // both ways: u32 ClipFormat, data. Text is UTF-8 with
                      // "\n" line endings; each side converts to its OS form.
+
+  // File transfer, viewer -> host (files dropped on the viewer window).
+  FileBegin   = 40,  // viewer->host: u32 id, u64 size, UTF-8 file name (no path)
+  FileData    = 41,  // viewer->host: u32 id, up to kFileChunk bytes, in order
+  FileEnd     = 42,  // viewer->host: u32 id
+  FileAck     = 43,  // host->viewer: u32 id, u64 bytes written so far
+  FileResult  = 44,  // host->viewer: u32 id, u8 FileStatus, UTF-8 message
 };
+
+enum class FileStatus : uint8_t {
+  Saved = 0,    // message: where it was saved
+  Refused = 1,  // message: why (disabled, no space, ...)
+  Failed = 2,   // message: what went wrong
+};
+constexpr size_t kFileChunk = 64u << 10;      // FileData payload size
+constexpr uint64_t kFileWindow = 1u << 20;    // max bytes sent but not yet acked
+constexpr uint64_t kFileAckEvery = 256u << 10;
 
 enum class ClipFormat : uint32_t {
   Text = 1,

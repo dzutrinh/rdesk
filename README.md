@@ -4,7 +4,8 @@ A cross-platform remote-desktop tool (Windows first, macOS next).
 
 **Current state:** LAN-only, encrypted. The host captures the primary screen with DXGI
 Desktop Duplication, encodes it as H.264 (FFmpeg, hardware encoder when available),
-and streams it over TCP. Clipboard text syncs both ways.
+and streams it over TCP. Clipboard text syncs both ways, and files dropped on the viewer
+window are sent to the host.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
@@ -44,6 +45,7 @@ On the machine to be controlled:
 
 ```
 rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only] [--no-clipboard]
+           [--no-files] [--files-dir DIR]
            [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 70]
 ```
 
@@ -60,13 +62,20 @@ On the controlling machine:
 
 ```
 rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
-             [--seconds N] [--save last.jpg]
+             [--seconds N] [--save last.jpg] [--send FILE]...
 ```
 
 **Clipboard:** copied text (UTF-8, up to 8 MiB) syncs in both directions while connected;
 what was on either clipboard before connecting isn't sent. `--no-clipboard` on either side
 turns it off. Host `--view-only` ignores the viewer's mouse, keyboard *and* clipboard; viewer
 `--view-only` only stops sending mouse and keyboard.
+
+**Files:** drop files on the viewer window (or pass `--send FILE`, repeatable) and they're
+sent, encrypted, to the host's `Downloads/rdesk` folder (`--files-dir` changes it). Progress
+and the result show in the window title. Names are sanitized and never overwrite an existing
+file (`report (1).pdf`); half-received files are deleted if the connection drops. Host
+`--no-files` or `--view-only` refuses them. Folders and host → viewer transfers aren't
+supported yet.
 
 `--stats` prints fps, bitrate and decode time every 5 s (and clipboard transfers). `--seconds N` quits after N
 seconds and `--save` writes the last picture shown as a JPEG on exit (handy for tests).
@@ -92,6 +101,9 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/host/capture.h`, `capture_win.cpp` | Screen capture interface + DXGI impl |
 | `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
 | `src/host/clipboard.h`, `clipboard_win.cpp` | Clipboard interface + Windows listener impl |
+| `src/host/file_receiver.*` | Receives dropped files (portable) |
+| `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
+| `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
 | `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
 
 Keys travel as USB HID usage codes, so a macOS host only needs its own HID→keycode
@@ -114,4 +126,5 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 4. macOS host (ScreenCaptureKit, CGEvent, permissions)
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. ~~Clipboard text sync~~
-7. File transfer, multi-monitor, Windows service, GUI front-end
+7. ~~File transfer, viewer → host (drag and drop)~~
+8. Folders and host → viewer files, multi-monitor, Windows service, GUI front-end

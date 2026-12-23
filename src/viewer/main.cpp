@@ -18,6 +18,7 @@
 #include "common/protocol.h"
 #include "common/secure.h"
 #include "common/video.h"
+#include "viewer/file_sender.h"
 
 using namespace rd;
 using Clock = std::chrono::steady_clock;
@@ -30,6 +31,7 @@ struct Options {
   std::string password;
   bool viewOnly = false;
   bool clipboard = true;  // sync clipboard text with the host
+  std::vector<std::string> sendFiles;  // --send: files to send right after connecting
   bool stats = false;    // print fps / bitrate / decode time every 5 s
   int seconds = 0;       // quit after N seconds (0 = run until closed)
   std::string savePath;  // on exit, save the last picture as JPEG
@@ -38,7 +40,9 @@ struct Options {
 void usage() {
   std::printf(
       "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
-      "                    [--seconds N] [--save last.jpg]\n"
+      "                    [--seconds N] [--save last.jpg] [--send FILE]...\n"
+      "  Drop files on the window to send them to the host. --send FILE does the\n"
+      "  same from the command line (repeatable).\n"
       "  --seconds N    quit after N seconds; with --save, handy for tests\n"
       "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n");
 }
@@ -52,6 +56,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--password" && (v = next())) o.password = v;
     else if (a == "--view-only") o.viewOnly = true;
     else if (a == "--no-clipboard") o.clipboard = false;
+    else if (a == "--send" && (v = next())) o.sendFiles.push_back(v);
     else if (a == "--stats") o.stats = true;
     else if (a == "--seconds" && (v = next())) o.seconds = std::atoi(v);
     else if (a == "--save" && (v = next())) o.savePath = v;
@@ -74,6 +79,14 @@ struct SharedFrame {
 
 Uint32 gFrameEvent = 0;
 Uint32 gClipboardEvent = 0;
+Uint32 gStatusEvent = 0;
+
+// Latest file-transfer status line, shown in the window title.
+struct StatusLine {
+  std::mutex mu;
+  std::string text;
+  bool fresh = false;
+};
 
 // Clipboard text from the host, waiting for the UI thread (SDL's clipboard
 // functions belong on the main thread).
@@ -84,7 +97,7 @@ struct PendingClipboard {
 };
 
 void receiveLoop(SecureChannel& s, Codec codec, SharedFrame& shared, PendingClipboard& clip,
-                 std::atomic<bool>& running, const Options& opt) {
+                 FileSender& files, std::atomic<bool>& running, const Options& opt) {
   JpegDecoder jpeg;
   H264Decoder h264;
   std::string err;
@@ -103,6 +116,20 @@ void receiveLoop(SecureChannel& s, Codec codec, SharedFrame& shared, PendingClip
 
   while (running && s.recvMessage(type, payload)) {
     Reader r(payload);
+    if (type == Msg::FileAck) {
+      uint32_t id = 0;
+      uint64_t written = 0;
+      if (r.get(id) && r.get(written)) files.onAck(id, written);
+      continue;
+    }
+    if (type == Msg::FileResult) {
+      uint32_t id = 0;
+      uint8_t st = 0;
+      if (r.get(id) && r.get(st) && st <= static_cast<uint8_t>(FileStatus::Failed))
+        files.onResult(id, static_cast<FileStatus>(st),
+                       std::string(reinterpret_cast<const char*>(r.rest()), r.remaining()));
+      continue;
+    }
     if (type == Msg::Clipboard) {
       uint32_t fmt = 0;
       if (opt.clipboard && r.get(fmt) && fmt == static_cast<uint32_t>(ClipFormat::Text) &&
@@ -264,8 +291,9 @@ int main(int argc, char** argv) {
               codec == Codec::H264 ? "H.264" : "JPEG");
 
   if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
-  gFrameEvent = SDL_RegisterEvents(2);
+  gFrameEvent = SDL_RegisterEvents(3);
   gClipboardEvent = gFrameEvent + 1;
+  gStatusEvent = gFrameEvent + 2;
 
   // Initial window: remote size, scaled down to fit 85% of the usable desktop.
   int winW = static_cast<int>(remoteW), winH = static_cast<int>(remoteH);
@@ -291,9 +319,23 @@ int main(int argc, char** argv) {
     clipSynced = toLf(cur);
     SDL_free(cur);
   }
+  StatusLine status;
+  FileSender files(s, [&status](const std::string& line) {
+    std::printf("  %s\n", line.c_str());
+    {
+      std::lock_guard<std::mutex> lock(status.mu);
+      status.text = line;
+      status.fresh = true;
+    }
+    SDL_Event ev{};
+    ev.type = gStatusEvent;
+    SDL_PushEvent(&ev);
+  });
+  for (const std::string& f : opt.sendFiles) files.enqueue(f);  // --send (tests, scripts)
+
   std::atomic<bool> running{true};
-  std::thread net(receiveLoop, std::ref(s), codec, std::ref(shared), std::ref(clip), std::ref(running),
-                  std::cref(opt));
+  std::thread net(receiveLoop, std::ref(s), codec, std::ref(shared), std::ref(clip), std::ref(files),
+                  std::ref(running), std::cref(opt));
 
   auto sendInput = [&](Msg m, const Writer& w) {
     if (!opt.viewOnly && texW > 0) s.sendMessage(m, w.data());
@@ -307,6 +349,18 @@ int main(int argc, char** argv) {
       do {
         if (ev.type == SDL_EVENT_QUIT) { running = false; break; }
         if (ev.type == gFrameEvent) continue;
+        if (ev.type == gStatusEvent) {
+          std::lock_guard<std::mutex> lock(status.mu);
+          if (status.fresh) {
+            status.fresh = false;
+            SDL_SetWindowTitle(window, (title + "  -  " + status.text).c_str());
+          }
+          continue;
+        }
+        if (ev.type == SDL_EVENT_DROP_FILE) {
+          if (ev.drop.data) files.enqueue(ev.drop.data);
+          continue;
+        }
         if (ev.type == gClipboardEvent) {  // host -> local clipboard
           std::lock_guard<std::mutex> lock(clip.mu);
           if (clip.fresh) {

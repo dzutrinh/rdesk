@@ -39,6 +39,7 @@ if(WIN32)
     src/host/capture_win.cpp
     src/host/input_win.cpp
     src/host/clipboard_win.cpp
+    src/host/file_receiver.cpp
   )
   target_link_libraries(rdesk-host PRIVATE rdesk_common d3d11 dxgi)
 elseif(APPLE)
@@ -46,5 +47,11 @@ elseif(APPLE)
 endif()
 
 # ---- viewer: the machine doing the controlling -------------------------------
-add_executable(rdesk-viewer src/viewer/main.cpp)
+add_executable(rdesk-viewer src/viewer/main.cpp src/viewer/file_sender.cpp)
 target_link_libraries(rdesk-viewer PRIVATE rdesk_common SDL3::SDL3)
+
+# ---- tests --------------------------------------------------------------------
+enable_testing()
+add_executable(rdesk-tests tests/sanitize_test.cpp src/host/file_receiver.cpp)
+target_link_libraries(rdesk-tests PRIVATE rdesk_common)
+add_test(NAME sanitize COMMAND rdesk-tests)

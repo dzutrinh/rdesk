@@ -7,10 +7,13 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
   host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
-  video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways.
+  video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways, file transfer
+  viewer → host (drop on window / `--send`).
   Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
   nvenc/qsv/mf/libx264 streams and decodes correctly; clipboard both directions, no echo
-  loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified).
+  loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified);
+  files: 200 MB byte-identical at ~430 MB/s loopback, Unicode names, duplicates, refusals,
+  .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
@@ -31,6 +34,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/input_win.cpp` | Windows | `SendInput`, HID usage → set-1 scan code table |
 | `src/host/clipboard.h` | yes | `Clipboard`: `start(onChange)`, `setText()` |
 | `src/host/clipboard_win.cpp` | Windows | Message-only window + `AddClipboardFormatListener` |
+| `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
+| `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
+| `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
 | `src/host/main.cpp` | **mostly** | Host loop. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
 | `src/viewer/main.cpp` | yes | SDL3 window, sends input |
 
@@ -51,7 +57,7 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
-- **Protocol version 3** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 4** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -104,6 +110,11 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
   (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
   loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before
   reading (apps still writing it fail otherwise); don't send what was there before connecting.
+- File transfer rules: names from the peer are untrusted, always go through
+  `sanitizeFileName()` (and add a test case to `tests/sanitize_test.cpp` for any new rule);
+  write to `.part`, rename on completion, delete on failure/disconnect; never overwrite.
+  Always build paths with `pathFromUtf8()`: a plain `std::string` path breaks non-ASCII
+  names on Windows.
 - Colors: the encoder converts BGRA → YUV as BT.709 limited range and the viewer's SDL
   texture is created with `SDL_COLORSPACE_BT709_LIMITED`. Keep both sides in sync.
 - Don't weaken the handshake (e.g. sending the password, skipping confirmation MACs).
