@@ -321,6 +321,11 @@ int main(int, char**) {
       picked.paths.clear();
     }
     if (remote && session) session->update(renderer);
+    // While the pointer shows the remote cursor, ImGui must leave it alone.
+    if (remote && session && session->localCursorActive())
+      io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else
+      io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
 
     // ---- UI ----
     ImGui_ImplSDLRenderer3_NewFrame();

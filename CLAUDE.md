@@ -17,6 +17,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
   GUI tested on one PC: sharing (connect, live stats, file received, disconnect), viewing
   (connect, view-only, full screen, disconnect, wrong-password error, recent list).
+  Remote cursor (protocol 5): position and shape from DXGI, drawn in view-only mode — checked
+  on one PC (arrow and I-beam, scaled with the picture). Control mode (local pointer takes
+  the remote shape) only smoke-tested: on one PC the viewer's own cursor feeds back.
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
@@ -64,7 +67,7 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as 
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
-- **Protocol version 4** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 5** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -80,6 +83,14 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as 
   Write a HID → macOS virtual keycode (`kVK_*`, Carbon `Events.h`) table, the counterpart of
   `buildKeyTable()` in `input_win.cpp`. Modifiers 0xE0–0xE7: Ctrl/Shift/Alt(Option)/GUI(Cmd).
   Set modifier flags on key events, or shortcuts like Cmd+C won't register.
+- **Cursor:** the capture must not include the pointer (`showsCursor = NO`); instead
+  `cursor()` returns a `CursorState` that `grab()` keeps current: hotspot position normalized
+  0..65535 over the captured image, `visible`, and the shape as straight-alpha BGRA (≤ 256 px,
+  `CursorShape`), each with a serial that changes when that part changes. The host sends
+  `CursorPos` / `CursorShape` when a serial changes. On macOS: position from
+  `CGEventGetLocation(CGEventCreate(NULL))` (points → pixels), shape from
+  `NSCursor.currentSystemCursor` (image + hotSpot), polled in `grab()`.
+  Unverified on macOS: SDL color-cursor sizing on Retina in the viewer (`applyLocalCursor`).
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
   arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
   re-encodes the last image a few times while the screen is idle, to sharpen it). ScreenCaptureKit is push-based:

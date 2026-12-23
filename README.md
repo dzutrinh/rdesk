@@ -9,6 +9,11 @@ window are sent to the host.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
+The remote mouse pointer isn't part of the video: the host sends its position and shape
+separately. In view-only mode the viewer draws it where it is on the remote screen; while
+you control the remote computer, your own pointer takes the remote shape (I-beam, hand,
+resize arrows...) when it is over the picture, so it moves without lag.
+
 Three programs are built: **`rdesk`**, the GUI app (Dear ImGui) that does both jobs in one
 window, plus the command-line `rdesk-host` and `rdesk-viewer`, handy for scripts and tests.
 
@@ -137,7 +142,7 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 
 ## Known limitations
 
-- Primary monitor only; no remote cursor shape (your local cursor is shown).
+- Primary monitor only.
 - H.264 decoding is in software (fine up to ~4K); no hardware decode yet.
 - No NAT traversal: host must be reachable directly by IP.
 - UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
