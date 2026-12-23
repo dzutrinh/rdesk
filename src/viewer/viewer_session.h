@@ -44,7 +44,7 @@ class ViewerSession {
   using Log = std::function<void(const std::string&)>;  // called from any thread
 
   // SDL user events this session posts (event.user.code). Register after SDL_Init.
-  enum EventCode : Sint32 { kFrame = 1, kClipboard = 2, kStatus = 3, kEnded = 4 };
+  enum EventCode : Sint32 { kFrame = 1, kClipboard = 2, kStatus = 3, kEnded = 4, kCursor = 5 };
   static Uint32 sdlEventType();
 
   explicit ViewerSession(Log log);
@@ -71,10 +71,15 @@ class ViewerSession {
   // Returns true if the event was consumed. Pointer events are forwarded only
   // when `pointerAllowed` and over the picture; keys only when `keyboardAllowed`.
   bool handleEvent(const SDL_Event& ev, bool pointerAllowed, bool keyboardAllowed);
-  // Uploads a new frame and applies host clipboard text. True if the picture changed.
+  // Uploads a new frame and cursor, and sets the local mouse cursor. True if
+  // the picture or the remote cursor changed (redraw).
   bool update(SDL_Renderer* r);
-  // Draws the remote screen letterboxed into `area` (window coordinates).
+  // Draws the remote screen letterboxed into `area` (window coordinates),
+  // with the remote cursor on top when it isn't the local one.
   void render(SDL_Renderer* r, const SDL_FRect& area);
+  // True while the local pointer is over the picture and shows the remote
+  // cursor shape: the app must not change the mouse cursor meanwhile.
+  bool localCursorActive() const { return localMode_ != LocalCursor::None; }
   bool saveSnapshot(const std::string& path);
   void releaseInput();  // sends key/button releases (e.g. on focus loss)
 
@@ -83,6 +88,9 @@ class ViewerSession {
   void post(Sint32 code);
   void send(Msg m, const Writer& w);
   bool toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const;
+  float cursorScale() const;
+  void applyLocalCursor(float density);  // window pixels per unit: 2 on Retina, 1 on Windows
+  void restoreLocalCursor();
 
   Log log_;
   ViewerConfig cfg_;
@@ -105,6 +113,10 @@ class ViewerSession {
   bool clipFresh_ = false;
   std::string status_, endReason_;
   ViewerStats stats_;
+  bool curVisible_ = false, curDirty_ = false, curShapeFresh_ = false;
+  uint16_t curNx_ = 0, curNy_ = 0;
+  int curW_ = 0, curH_ = 0, curHotX_ = 0, curHotY_ = 0;
+  std::vector<uint8_t> curPixels_;
 
   // UI thread only
   SDL_Texture* tex_ = nullptr;
@@ -113,6 +125,19 @@ class ViewerSession {
   SDL_FRect dst_{};          // where the picture was last drawn
   bool clipInit_ = false;
   std::string clipSynced_;   // text both sides have; never echoed back
+  // Remote cursor, UI-thread copies. While controlling with the pointer over
+  // the picture, the local cursor takes the remote shape (no lag); otherwise
+  // the remote cursor is drawn at the remote position.
+  enum class LocalCursor { None, Custom, Hidden };
+  SDL_Texture* curTex_ = nullptr;
+  SDL_Cursor* localCur_ = nullptr;
+  float localCurScale_ = 0, localCurDensity_ = 0;
+  LocalCursor localMode_ = LocalCursor::None;
+  bool pointerOver_ = false;
+  bool uiCurVisible_ = false;
+  uint16_t uiCurNx_ = 0, uiCurNy_ = 0;
+  int uiCurW_ = 0, uiCurH_ = 0, uiHotX_ = 0, uiHotY_ = 0;
+  std::vector<uint8_t> uiCurPixels_;
   std::set<int> keysDown_;
   unsigned buttonsDown_ = 0;
 };

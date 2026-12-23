@@ -28,6 +28,9 @@ ViewerSession::ViewerSession(Log log) : log_(std::move(log)) { sdlEventType(); }
 
 ViewerSession::~ViewerSession() {
   disconnect();
+  restoreLocalCursor();
+  if (localCur_) SDL_DestroyCursor(localCur_);
+  if (curTex_) SDL_DestroyTexture(curTex_);
   if (tex_) SDL_DestroyTexture(tex_);
 }
 
@@ -54,7 +57,10 @@ std::string ViewerSession::statusLine() const {
 }
 
 void ViewerSession::setViewOnly(bool v) {
-  if (v) releaseInput();
+  if (v) {
+    releaseInput();
+    pointerOver_ = false;
+  }
   viewOnly_ = v;
 }
 
@@ -104,6 +110,8 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
     endReason_.clear();
     status_.clear();
     fresh_ = clipFresh_ = false;
+    curVisible_ = curShapeFresh_ = false;
+    curDirty_ = true;
   }
   closing_ = false;
   active_ = true;
@@ -173,6 +181,39 @@ void ViewerSession::receiveLoop() {
           clipFresh_ = true;
         }
         post(kClipboard);
+      }
+      continue;
+    }
+    if (type == Msg::CursorPos) {
+      uint16_t nx = 0, ny = 0;
+      uint8_t visible = 0;
+      if (r.get(nx) && r.get(ny) && r.get(visible)) {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          curNx_ = nx;
+          curNy_ = ny;
+          curVisible_ = visible != 0;
+          curDirty_ = true;
+        }
+        post(kCursor);
+      }
+      continue;
+    }
+    if (type == Msg::CursorShape) {
+      uint16_t cw = 0, ch = 0, hx = 0, hy = 0;
+      if (r.get(cw) && r.get(ch) && r.get(hx) && r.get(hy) && cw > 0 && ch > 0 &&
+          cw <= kMaxCursorSize && ch <= kMaxCursorSize && hx < cw && hy < ch &&
+          r.remaining() == size_t(cw) * ch * 4) {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          curW_ = cw;
+          curH_ = ch;
+          curHotX_ = hx;
+          curHotY_ = hy;
+          curPixels_.assign(r.rest(), r.rest() + r.remaining());
+          curShapeFresh_ = curDirty_ = true;
+        }
+        post(kCursor);
       }
       continue;
     }
@@ -321,6 +362,14 @@ bool ViewerSession::handleEvent(const SDL_Event& ev, bool pointerAllowed, bool k
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       releaseInput();  // no stuck Ctrl/Alt on the host
       return false;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+      pointerOver_ = false;
+      return false;
+    case SDL_EVENT_MOUSE_MOTION: {
+      uint16_t ignx, igny;
+      pointerOver_ = !viewOnly_ && pointerAllowed && toRemote(ev.motion.x, ev.motion.y, ignx, igny);
+      break;
+    }
     default: break;
   }
   if (viewOnly_) return false;
@@ -373,32 +422,123 @@ bool ViewerSession::update(SDL_Renderer* r) {
       SDL_free(cur);
     }
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!fresh_) return false;
-  fresh_ = false;
-  if (!tex_ || texW_ != frameW_ || texH_ != frameH_ || texYuv_ != isYuv_) {
-    if (tex_) SDL_DestroyTexture(tex_);
-    texW_ = frameW_;
-    texH_ = frameH_;
-    texYuv_ = isYuv_;
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                          texYuv_ ? SDL_PIXELFORMAT_IYUV : SDL_PIXELFORMAT_ARGB8888);
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, texW_);
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, texH_);
-    if (texYuv_)  // must match the encoder: BT.709, limited range
-      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT709_LIMITED);
-    tex_ = SDL_CreateTextureWithProperties(r, props);
-    SDL_DestroyProperties(props);
+  bool changed = false, newShape = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (curDirty_) {
+      curDirty_ = false;
+      changed = true;
+      uiCurVisible_ = curVisible_;
+      uiCurNx_ = curNx_;
+      uiCurNy_ = curNy_;
+      if (curShapeFresh_) {
+        curShapeFresh_ = false;
+        newShape = true;
+        uiCurW_ = curW_;
+        uiCurH_ = curH_;
+        uiHotX_ = curHotX_;
+        uiHotY_ = curHotY_;
+        uiCurPixels_ = curPixels_;
+      }
+    }
+    if (fresh_) {
+      fresh_ = false;
+      if (!tex_ || texW_ != frameW_ || texH_ != frameH_ || texYuv_ != isYuv_) {
+        if (tex_) SDL_DestroyTexture(tex_);
+        texW_ = frameW_;
+        texH_ = frameH_;
+        texYuv_ = isYuv_;
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                              texYuv_ ? SDL_PIXELFORMAT_IYUV : SDL_PIXELFORMAT_ARGB8888);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, texW_);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, texH_);
+        if (texYuv_)  // must match the encoder: BT.709, limited range
+          SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT709_LIMITED);
+        tex_ = SDL_CreateTextureWithProperties(r, props);
+        SDL_DestroyProperties(props);
+      }
+      if (tex_) {
+        if (texYuv_)
+          SDL_UpdateYUVTexture(tex_, nullptr, yuv_.y.data(), yuv_.pitchY, yuv_.u.data(), yuv_.pitchUV,
+                               yuv_.v.data(), yuv_.pitchUV);
+        else
+          SDL_UpdateTexture(tex_, nullptr, bgra_.data(), texW_ * 4);
+        changed = true;
+      }
+    }
   }
-  if (!tex_) return false;
-  if (texYuv_)
-    SDL_UpdateYUVTexture(tex_, nullptr, yuv_.y.data(), yuv_.pitchY, yuv_.u.data(), yuv_.pitchUV,
-                         yuv_.v.data(), yuv_.pitchUV);
-  else
-    SDL_UpdateTexture(tex_, nullptr, bgra_.data(), texW_ * 4);
-  return true;
+  if (newShape) {
+    if (curTex_) SDL_DestroyTexture(curTex_);
+    // ARGB8888 is B,G,R,A in memory on little-endian machines: the wire order.
+    curTex_ = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, uiCurW_, uiCurH_);
+    if (curTex_) {
+      SDL_UpdateTexture(curTex_, nullptr, uiCurPixels_.data(), uiCurW_ * 4);
+      SDL_SetTextureBlendMode(curTex_, SDL_BLENDMODE_BLEND);
+      SDL_SetTextureScaleMode(curTex_, SDL_SCALEMODE_LINEAR);
+    }
+    if (localCur_) localCurScale_ = 0;  // rebuild the local cursor too
+  }
+  applyLocalCursor(SDL_GetWindowPixelDensity(SDL_GetRenderWindow(r)));
+  return changed;
+}
+
+float ViewerSession::cursorScale() const {
+  if (texW_ <= 0 || dst_.w <= 1) return 1.0f;
+  return std::clamp(dst_.w / texW_, 0.6f, 4.0f);  // follow the picture, but stay usable
+}
+
+void ViewerSession::restoreLocalCursor() {
+  if (localMode_ == LocalCursor::None) return;
+  SDL_SetCursor(SDL_GetDefaultCursor());
+  SDL_ShowCursor();
+  localMode_ = LocalCursor::None;
+}
+
+void ViewerSession::applyLocalCursor(float density) {
+  if (!active_ || !pointerOver_ || viewOnly_ || uiCurPixels_.empty()) {
+    restoreLocalCursor();
+    return;
+  }
+  if (!uiCurVisible_) {  // e.g. a video player hid it
+    if (localMode_ != LocalCursor::Hidden) SDL_HideCursor();
+    localMode_ = LocalCursor::Hidden;
+    return;
+  }
+  const float scale = cursorScale();
+  bool rebuilt = false;
+  if (!localCur_ || std::fabs(scale - localCurScale_) > 0.05f || density != localCurDensity_) {
+    SDL_Surface* src = SDL_CreateSurfaceFrom(uiCurW_, uiCurH_, SDL_PIXELFORMAT_ARGB8888,
+                                             uiCurPixels_.data(), uiCurW_ * 4);
+    if (!src) return;
+    const int w = std::max(1, int(std::lround(uiCurW_ * scale)));
+    const int h = std::max(1, int(std::lround(uiCurH_ * scale)));
+    SDL_Surface* scaled = (w == uiCurW_ && h == uiCurH_) ? src : SDL_ScaleSurface(src, w, h, SDL_SCALEMODE_LINEAR);
+    if (scaled && density > 1) {  // Retina: `scaled` sets the size, this version is the one shown
+      SDL_Surface* sharp = SDL_ScaleSurface(src, int(std::lround(w * density)), int(std::lround(h * density)),
+                                            SDL_SCALEMODE_LINEAR);
+      if (sharp) SDL_AddSurfaceAlternateImage(scaled, sharp);
+      SDL_DestroySurface(sharp);
+    }
+    SDL_Cursor* c = scaled ? SDL_CreateColorCursor(scaled, std::min(w - 1, int(uiHotX_ * scale)),
+                                                   std::min(h - 1, int(uiHotY_ * scale)))
+                           : nullptr;
+    if (scaled && scaled != src) SDL_DestroySurface(scaled);
+    SDL_DestroySurface(src);
+    if (!c) return;
+    if (localMode_ == LocalCursor::Custom) SDL_SetCursor(c);  // before freeing the one in use
+    if (localCur_) SDL_DestroyCursor(localCur_);
+    localCur_ = c;
+    localCurScale_ = scale;
+    localCurDensity_ = density;
+    rebuilt = true;
+  }
+  if (localMode_ != LocalCursor::Custom || rebuilt) {
+    SDL_SetCursor(localCur_);
+    SDL_ShowCursor();
+  }
+  localMode_ = LocalCursor::Custom;
 }
 
 void ViewerSession::render(SDL_Renderer* r, const SDL_FRect& area) {
@@ -409,6 +549,13 @@ void ViewerSession::render(SDL_Renderer* r, const SDL_FRect& area) {
   dst_.x = area.x + (area.w - dst_.w) / 2;
   dst_.y = area.y + (area.h - dst_.h) / 2;
   SDL_RenderTexture(r, tex_, nullptr, &dst_);
+
+  if (curTex_ && uiCurVisible_ && localMode_ == LocalCursor::None) {
+    const float s = cursorScale();
+    SDL_FRect c{dst_.x + uiCurNx_ / 65536.0f * dst_.w - uiHotX_ * s,
+                dst_.y + uiCurNy_ / 65536.0f * dst_.h - uiHotY_ * s, uiCurW_ * s, uiCurH_ * s};
+    SDL_RenderTexture(r, curTex_, nullptr, &c);
+  }
 }
 
 bool ViewerSession::saveSnapshot(const std::string& path) {

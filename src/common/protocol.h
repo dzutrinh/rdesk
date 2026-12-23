@@ -13,7 +13,7 @@ namespace rd {
 
 constexpr uint16_t kDefaultPort     = 47800;
 constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
-constexpr uint32_t kProtocolVersion = 4;  // 2: SPAKE2 + encryption, 3: H.264, 4: files
+constexpr uint32_t kProtocolVersion = 5;  // 2: SPAKE2 + encryption, 3: H.264, 4: files, 5: cursor
 constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
 
 enum class Msg : uint32_t {
@@ -46,7 +46,14 @@ enum class Msg : uint32_t {
   FileEnd     = 42,  // viewer->host: u32 id
   FileAck     = 43,  // host->viewer: u32 id, u64 bytes written so far
   FileResult  = 44,  // host->viewer: u32 id, u8 FileStatus, UTF-8 message
+
+  // Remote mouse pointer (the video doesn't include it).
+  CursorPos   = 50,  // host->viewer: u16 x, u16 y (hotspot, normalized 0..65535), u8 visible
+  CursorShape = 51,  // host->viewer: u16 width, u16 height, u16 hotX, u16 hotY,
+                     //               width*height BGRA pixels, straight alpha
 };
+
+constexpr int kMaxCursorSize = 256;  // pixels, each side
 
 enum class FileStatus : uint8_t {
   Saved = 0,    // message: where it was saved

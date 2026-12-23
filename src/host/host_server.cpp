@@ -326,6 +326,7 @@ void HostServer::serveViewer(Socket& sock) {
   const auto interval = std::chrono::microseconds(1000000 / cfg_.fps);
   const int timeoutMs = static_cast<int>(1000 / cfg_.fps);
   auto lastSent = Clock::now(), nextSend = lastSent;
+  uint32_t sentCursorPos = 0, sentCursorShape = 0;  // serials last sent
   bool haveFrame = true;  // fv points at a valid image
   bool dirty = true;      // fv holds a change not yet sent
   bool forceKey = true;
@@ -389,6 +390,7 @@ void HostServer::serveViewer(Socket& sock) {
       case ScreenCapture::Result::Error:
         haveFrame = dirty = false;  // fv pointed into the old capture
         refreshLeft = 0;
+        sentCursorPos = sentCursorShape = 0;  // a new capture counts from 0 again
         cap = openCapture();
         if (!cap) alive = false;
         break;
@@ -396,6 +398,26 @@ void HostServer::serveViewer(Socket& sock) {
         logf("screen sharing was stopped on this machine");
         alive = false;
         break;
+    }
+
+    // The pointer isn't in the video: send it separately (tiny, and right away
+    // rather than with the next encoded frame).
+    if (cap) {
+      const CursorState& c = cap->cursor();
+      if (c.shapeSerial != sentCursorShape && !c.shape.bgra.empty()) {
+        Writer cw;
+        cw.put(static_cast<uint16_t>(c.shape.width)).put(static_cast<uint16_t>(c.shape.height))
+            .put(static_cast<uint16_t>(c.shape.hotX)).put(static_cast<uint16_t>(c.shape.hotY))
+            .bytes(c.shape.bgra.data(), c.shape.bgra.size());
+        if (!s.sendMessage(Msg::CursorShape, cw.data())) break;
+        sentCursorShape = c.shapeSerial;
+      }
+      if (c.posSerial != sentCursorPos) {
+        Writer cw;
+        cw.put(c.nx).put(c.ny).put<uint8_t>(c.visible ? 1 : 0);
+        if (!s.sendMessage(Msg::CursorPos, cw.data())) break;
+        sentCursorPos = c.posSerial;
+      }
     }
 
     auto elapsed = Clock::now() - statsStart;

@@ -17,6 +17,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
   GUI tested on one PC: sharing (connect, live stats, file received, disconnect), viewing
   (connect, view-only, full screen, disconnect, wrong-password error, recent list).
+  Remote cursor (protocol 5): position and shape from DXGI, drawn in view-only mode — checked
+  on one PC (arrow and I-beam, scaled with the picture). Control mode (local pointer takes
+  the remote shape) only smoke-tested: on one PC the viewer's own cursor feeds back.
 - **Done on macOS** (macOS 27, M4 Pro, Apple Clang 21): host, viewer and GUI with the same
   features. Tested on one Mac: login, wrong password, version mismatch, a picture of the whole
   desktop (before H.264 was merged), a test window at 3024×1964 and 30 fps through
@@ -24,7 +27,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   files (200 MB byte-identical, bad names, refusals, .part cleanup), and the input code with a
   recorder in place of `CGEventPost`: AppKit understands its typing, shortcuts, clicks, drags
   and scrolling. GUI, driven by a script: missing permissions, sharing (also minimized), Copy
-  buttons, stopping with a viewer connected, viewing, view-only, a dropped file.
+  buttons, stopping with a viewer connected, viewing, view-only, a dropped file. Remote cursor,
+  with a pointer the test controls: shape, position, hidden, on another display; the viewer draws
+  it to within half a pixel, and its own pointer takes the remote shape.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
 - **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
   Mac host answers a request, and a new decoder can start from that picture.
@@ -74,7 +79,7 @@ cmake -S . -B build -G Ninja && cmake --build build
 
 ## Contracts every host must keep (the viewer depends on them)
 
-- **Protocol version 4** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 5** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -91,6 +96,11 @@ cmake -S . -B build -G Ninja && cmake --build build
   mapped by `buildKeyTable()` in each `input_*` file. Modifiers 0xE0–0xE7:
   Ctrl/Shift/Alt(Option)/GUI(Cmd). On macOS every event must carry the modifier flags, or
   shortcuts like Cmd+C won't register.
+- **Cursor:** the capture must not include the pointer; instead `cursor()` returns a
+  `CursorState` that `grab()` keeps current: hotspot position normalized 0..65535 over the
+  captured image, `visible`, and the shape as straight-alpha BGRA (≤ 256 px, `CursorShape`) in
+  captured pixels (Retina: 2 per point), each with a serial that changes when that part changes.
+  The host sends `CursorPos` / `CursorShape` when a serial changes.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
   arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
   re-encodes the last image a few times while the screen is idle, to sharpen it).
@@ -115,6 +125,13 @@ cmake -S . -B build -G Ninja && cmake --build build
 - **`NSPasteboard` crashes when two threads use it at once** (macOS 27.2). In the GUI, SDL uses it
   on the main thread, so `clipboard_mac.mm` does too. It must never wait for the main queue: the
   GUI's main thread waits for the session to end in `HostServer::stop()`.
+- **Pointer:** `grab()` polls it, the position 60 times a second and the shape 20 times.
+  `NSCursor.currentSystemCursor` works on any thread and without a permission, but Apple says it
+  will return nil one day: then the video includes the pointer (`showsCursor`) and no shape is
+  sent. `CGCursorIsVisible` is deprecated since 10.9, yet still right on macOS 27.2. A pointer on
+  a display that isn't shared counts as hidden.
+- **Viewer on Retina:** SDL takes a cursor's size in points, so `applyLocalCursor()` adds a second
+  version with all the pixels. Without it macOS enlarges the small one and it looks blurry.
 - **Clipboard:** files copied in Finder also offer their names as text; `clipboard_mac.mm` skips
   them. Newer macOS versions can ask the user before a program reads the clipboard
   (`NSPasteboard.accessBehavior`); on the test Mac it is "always allow".
@@ -122,7 +139,8 @@ cmake -S . -B build -G Ninja && cmake --build build
   `getCurrentProcessShareableContentWithCompletionHandler:`. To test input safely, link
   `input_mac.mm` with your own `CGEventPost` that records the events. For the clipboard, redirect
   `+[NSPasteboard generalPasteboard]` to a named pasteboard. `SDL_VIDEO_DRIVER=dummy` runs the
-  viewer without a window and without the real clipboard. Pass `--files-dir`.
+  viewer without a window and without the real clipboard. Pass `--files-dir`. Run such captures
+  one at a time: of two that start together, macOS refuses both ("declined TCCs", -3801).
 
 ## Next: tests that need a second machine
 
