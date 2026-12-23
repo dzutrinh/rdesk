@@ -94,15 +94,17 @@ std::string sanitizeFileName(const std::string& requested) {
   return clean;
 }
 
-FileReceiver::FileReceiver(SecureChannel& ch, fs::path dir, bool enabled, std::string refuseReason)
-    : ch_(ch), dir_(std::move(dir)), enabled_(enabled), refuseReason_(std::move(refuseReason)) {}
+FileReceiver::FileReceiver(SecureChannel& ch, fs::path dir, bool enabled, std::string refuseReason,
+                           Log log)
+    : ch_(ch), dir_(std::move(dir)), enabled_(enabled), refuseReason_(std::move(refuseReason)),
+      log_(log ? std::move(log) : [](const std::string& line) { std::printf("  %s\n", line.c_str()); }) {}
 
 FileReceiver::~FileReceiver() {
   for (auto& [id, in] : active_) {
     in.out.close();
     std::error_code ec;
     fs::remove(in.partPath, ec);
-    std::printf("  file cancelled: %s\n", in.name.c_str());
+    log_("file cancelled: " + in.name);
   }
 }
 
@@ -128,7 +130,7 @@ void FileReceiver::fail(uint32_t id, const std::string& message) {
     it->second.out.close();
     std::error_code ec;
     fs::remove(it->second.partPath, ec);
-    std::printf("  file failed: %s: %s\n", it->second.name.c_str(), message.c_str());
+    log_("file failed: " + it->second.name + ": " + message);
     active_.erase(it);
   }
   result(id, FileStatus::Failed, message);
@@ -168,7 +170,7 @@ void FileReceiver::begin(Reader& r) {
   in.partPath = dir_ / pathFromUtf8(name + ".part");
   in.out.open(in.partPath, std::ios::binary | std::ios::trunc);
   if (!in.out) return result(id, FileStatus::Failed, "cannot create " + pathToUtf8(in.partPath));
-  std::printf("  receiving %s (%llu bytes)\n", name.c_str(), static_cast<unsigned long long>(size));
+  log_("receiving " + name + " (" + std::to_string(size) + " bytes)");
   active_.emplace(id, std::move(in));
 }
 
@@ -208,7 +210,7 @@ void FileReceiver::end(Reader& r) {
   if (ec) return fail(id, "cannot rename: " + ec.message());
 
   std::string where = pathToUtf8(fs::path(finalPath).make_preferred());
-  std::printf("  saved %s\n", where.c_str());
+  log_("saved " + where);
   active_.erase(it);
   result(id, FileStatus::Saved, where);
 }

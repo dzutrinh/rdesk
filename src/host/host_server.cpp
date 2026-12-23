@@ -1,0 +1,386 @@
+#include "host/host_server.h"
+
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+#include "common/jpeg.h"
+#include "common/paths.h"
+#include "common/video.h"
+#include "host/capture.h"
+#include "host/clipboard.h"
+#include "host/file_receiver.h"
+#include "host/input.h"
+
+using Clock = std::chrono::steady_clock;
+
+namespace rd {
+
+std::string randomPassword() {
+  // 32 symbols without look-alikes (0/o, 1/l/i): 8 chars = 40 bits.
+  const char alphabet[] = "abcdefghjkmnpqrstuvwxyz23456789";
+  std::string pw;
+  for (int i = 0; i < 8; ++i) pw += alphabet[randombytes_uniform(sizeof alphabet - 1)];
+  return pw;
+}
+
+HostServer::HostServer(Log log) : log_(std::move(log)) {}
+
+HostServer::~HostServer() { stop(); }
+
+void HostServer::logf(const char* fmt, ...) {
+  char buf[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (log_) log_(buf);
+}
+
+void HostServer::setStatus(const std::function<void(HostStatus&)>& f) {
+  std::lock_guard<std::mutex> lock(mu_);
+  f(status_);
+}
+
+HostStatus HostServer::status() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return status_;
+}
+
+bool HostServer::start(const HostConfig& cfg, std::string& err) {
+  if (running_) { err = "already running"; return false; }
+  if (cfg.password.empty()) { err = "a password is required"; return false; }
+  cfg_ = cfg;
+  cfg_.fps = cfg.fps < 1 ? 1 : cfg.fps > 60 ? 60 : cfg.fps;
+  if (cfg_.quality < 1 || cfg_.quality > 100) cfg_.quality = 70;
+
+  // Derive the password secret once, with a fresh salt per start.
+  uint8_t salt[kSaltBytes];
+  randombytes_buf(salt, sizeof salt);
+  if (!derivePasswordSecret(cfg_.password, salt, secret_)) {
+    err = "password hashing failed (out of memory?)";
+    return false;
+  }
+  listener_ = Socket::listenOn(cfg_.port, err);
+  if (!listener_.valid()) return false;
+
+  failures_ = 0;
+  std::filesystem::path filesDir =
+      cfg_.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(cfg_.filesDir);
+  setStatus([&](HostStatus& s) {
+    s = HostStatus{};
+    s.state = HostStatus::State::Listening;
+    s.filesDir = pathToUtf8(filesDir.make_preferred());
+  });
+  running_ = true;
+  thread_ = std::thread([this] { acceptLoop(); });
+  logf("listening on port %u (encrypted: SPAKE2 + XChaCha20-Poly1305)%s", cfg_.port,
+       cfg_.viewOnly ? ", view-only" : "");
+  return true;
+}
+
+void HostServer::stop() {
+  if (!running_ && !thread_.joinable()) return;
+  running_ = false;
+  cv_.notify_all();
+  disconnect();
+  if (thread_.joinable()) thread_.join();
+  listener_.close();
+  sodium_memzero(&secret_, sizeof secret_);
+  setStatus([](HostStatus& s) { s = HostStatus{}; });
+  logf("stopped");
+}
+
+void HostServer::disconnect() {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (session_) session_->shutdown();
+}
+
+void HostServer::acceptLoop() {
+  while (running_) {
+    if (!listener_.waitReadable(200)) continue;  // poll so stop() is noticed
+    std::string peer;
+    Socket s = listener_.accept(&peer);
+    if (!s.valid()) continue;
+    logf("connection from %s", peer.c_str());
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      session_ = &s;
+      status_.peer = peer;
+    }
+    serveViewer(s);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      session_ = nullptr;
+      if (status_.state == HostStatus::State::Connected || !status_.peer.empty()) {
+        std::string dir = status_.filesDir;
+        status_ = HostStatus{};
+        status_.state = running_ ? HostStatus::State::Listening : HostStatus::State::Stopped;
+        status_.filesDir = dir;
+      }
+    }
+  }
+}
+
+namespace {
+
+void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wantKey,
+               Clipboard* clipboard, FileReceiver& files, bool viewOnly,
+               const std::function<void(const char*, size_t)>& note) {
+  Msg type;
+  std::vector<uint8_t> p;
+  while (alive && s.recvMessage(type, p)) {
+    if (type == Msg::KeyframeRequest) { wantKey = true; continue; }
+    if (files.handle(type, p)) continue;  // refuses by itself when disabled
+    if (viewOnly) continue;
+    Reader r(p);
+    switch (type) {
+      case Msg::Clipboard: {
+        uint32_t fmt;
+        if (clipboard && r.get(fmt) && fmt == static_cast<uint32_t>(ClipFormat::Text) &&
+            r.remaining() <= kMaxClipboardBytes) {
+          clipboard->setText(std::string(reinterpret_cast<const char*>(r.rest()), r.remaining()));
+          note("clipboard <- viewer", r.remaining());
+        }
+        break;
+      }
+      case Msg::MouseMove: {
+        uint16_t x, y;
+        if (r.get(x) && r.get(y)) input::mouseMove(x, y);
+        break;
+      }
+      case Msg::MouseButton: {
+        uint8_t b, down;
+        if (r.get(b) && r.get(down)) input::mouseButton(b, down != 0);
+        break;
+      }
+      case Msg::MouseWheel: {
+        int16_t dx, dy;
+        if (r.get(dx) && r.get(dy)) input::mouseWheel(dx, dy);
+        break;
+      }
+      case Msg::Key: {
+        uint16_t usage;
+        uint8_t down;
+        if (r.get(usage) && r.get(down)) input::key(usage, down != 0);
+        break;
+      }
+      default: break;  // ignore unknown messages
+    }
+  }
+  alive = false;
+}
+
+}  // namespace
+
+void HostServer::serveViewer(Socket& sock) {
+  SecureChannel s(sock);
+  switch (s.acceptHost(secret_)) {
+    case SecureChannel::Auth::Ok:
+      failures_ = 0;
+      break;
+    case SecureChannel::Auth::BadPassword: {
+      ++failures_;
+      int wait = 1 << (failures_ < 6 ? failures_ : 6);
+      if (wait > 60) wait = 60;
+      logf("wrong password (%d in a row); next login accepted in %d s", failures_, wait);
+      sock.close();
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait_for(lock, std::chrono::seconds(wait), [this] { return !running_; });
+      return;
+    }
+    case SecureChannel::Auth::VersionMismatch:
+      logf("viewer rejected: protocol version mismatch");
+      return;
+    case SecureChannel::Auth::ProtocolError:
+      logf("viewer rejected: handshake failed");
+      return;
+  }
+
+  std::atomic<bool> alive{true};
+  std::atomic<bool> wantKey{false};
+  auto live = [&] { return alive && running_; };
+
+  // Retries while the desktop is unavailable (UAC prompt, lock screen, mode change).
+  auto openCapture = [&]() -> std::unique_ptr<ScreenCapture> {
+    std::string err, lastErr;
+    while (live()) {
+      auto cap = ScreenCapture::create();
+      if (cap->init(err)) return cap;
+      if (err != lastErr) logf("capture: %s (retrying)", err.c_str());
+      lastErr = err;
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    return nullptr;
+  };
+  auto cap = openCapture();
+  if (!cap) return;
+
+  // Grab one frame so the viewer learns the screen size immediately.
+  FrameView fv;
+  ScreenCapture::Result res;
+  while ((res = cap->grab(100, fv)) == ScreenCapture::Result::NoChange && live()) {}
+  if (res != ScreenCapture::Result::NewFrame) return;
+
+  Codec codec = cfg_.codec;
+  H264Encoder h264;
+  JpegEncoder jpeg(cfg_.quality);
+  auto openH264 = [&](int w, int h) {
+    std::string err;
+    EncoderConfig ec{w, h, cfg_.fps, cfg_.bitrateKbps, cfg_.encoder};
+    if (h264.open(ec, err)) return true;
+    logf("H.264: %s", err.c_str());
+    return false;
+  };
+  if (codec == Codec::H264 && !openH264(fv.width, fv.height)) {
+    logf("falling back to JPEG");
+    codec = Codec::Jpeg;
+  }
+
+  Writer w;
+  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec));
+  if (!s.sendMessage(Msg::Welcome, w.data())) return;
+
+  char video[128];
+  if (codec == Codec::H264)
+    std::snprintf(video, sizeof video, "H.264 (%s, %d kbps)", h264.name().c_str(), h264.bitrateKbps());
+  else
+    std::snprintf(video, sizeof video, "JPEG (quality %d)", cfg_.quality);
+  logf("viewer connected, sharing %dx%d at up to %d fps, %s", fv.width, fv.height, cfg_.fps, video);
+  setStatus([&](HostStatus& st) {
+    st.state = HostStatus::State::Connected;
+    st.width = fv.width;
+    st.height = fv.height;
+    st.video = video;
+  });
+
+  std::function<void(const char*, size_t)> note = [this](const char* what, size_t n) {
+    logf("%s (%zu bytes)", what, n);
+  };
+
+  // Clipboard: host -> viewer always (unless disabled); viewer -> host only
+  // when remote input is allowed.
+  std::unique_ptr<Clipboard> clipboard;
+  if (cfg_.clipboard) {
+    clipboard = Clipboard::create();
+    bool ok = clipboard->start([&s, &note](const std::string& text) {
+      if (text.size() > kMaxClipboardBytes) return;
+      Writer cw;
+      cw.put(static_cast<uint32_t>(ClipFormat::Text)).bytes(text.data(), text.size());
+      s.sendMessage(Msg::Clipboard, cw.data());
+      note("clipboard -> viewer", text.size());
+    });
+    if (!ok) {
+      logf("clipboard sync unavailable");
+      clipboard.reset();
+    }
+  }
+
+  std::filesystem::path filesDir =
+      cfg_.filesDir.empty() ? downloadsDir() / "rdesk" : pathFromUtf8(cfg_.filesDir);
+  FileReceiver files(s, filesDir, cfg_.files && !cfg_.viewOnly,
+                     cfg_.viewOnly ? "host is view-only" : "host doesn't accept files",
+                     [this](const std::string& line) { logf("%s", line.c_str()); });
+
+  std::thread inputThread(inputLoop, std::ref(s), std::ref(alive), std::ref(wantKey),
+                          clipboard.get(), std::ref(files), cfg_.viewOnly, std::cref(note));
+
+  // After the screen stops changing, H.264 re-encodes the last image a few
+  // times so a blurry frame from a big change sharpens up.
+  constexpr int kRefreshFrames = 4;
+  const auto interval = std::chrono::microseconds(1000000 / cfg_.fps);
+  const int timeoutMs = static_cast<int>(1000 / cfg_.fps);
+  auto lastSent = Clock::now() - interval;
+  bool haveFrame = true;  // fv points at a valid image
+  bool dirty = true;      // fv holds a change not yet sent
+  bool forceKey = true;
+  int refreshLeft = 0;
+  std::vector<uint8_t> packet, msg;
+  uint64_t frames = 0, bytes = 0, logFrames = 0, logBytes = 0;
+  auto statsStart = Clock::now(), logStart = Clock::now();
+
+  while (live()) {
+    auto now = Clock::now();
+    bool keyRequested = codec == Codec::H264 && wantKey.load();
+    bool refresh = refreshLeft > 0 && now - lastSent >= interval * 3;
+    if (haveFrame && (dirty || keyRequested || refresh) && now - lastSent >= interval) {
+      msg.clear();
+      Writer hdr;
+      if (codec == Codec::H264) {
+        if ((fv.width & ~1) != h264.width() || (fv.height & ~1) != h264.height()) {
+          if (!openH264(fv.width, fv.height)) break;  // resolution changed
+          forceKey = true;
+        }
+        if (wantKey.exchange(false)) forceKey = true;
+        bool isKey = false;
+        if (!h264.encode(fv.bgra, fv.pitch, forceKey, packet, isKey)) {
+          logf("H.264 encode failed");
+          break;
+        }
+        forceKey = false;
+        if (!packet.empty()) {
+          hdr.put<uint32_t>(h264.width()).put<uint32_t>(h264.height()).put<uint8_t>(isKey ? 1 : 0);
+          msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
+          msg.insert(msg.end(), packet.begin(), packet.end());
+          if (!s.sendMessage(Msg::Video, msg)) break;
+        }
+        refreshLeft = dirty ? kRefreshFrames : refreshLeft - 1;
+      } else {
+        if (!jpeg.encode(fv.bgra, fv.width, fv.height, fv.pitch)) break;
+        hdr.put<uint32_t>(fv.width).put<uint32_t>(fv.height);
+        msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
+        msg.insert(msg.end(), jpeg.data(), jpeg.data() + jpeg.size());
+        if (!s.sendMessage(Msg::Frame, msg)) break;
+      }
+      lastSent = now;
+      dirty = false;
+      ++frames;
+      ++logFrames;
+      bytes += msg.size();
+      logBytes += msg.size();
+    }
+
+    FrameView next;
+    switch (cap->grab(timeoutMs, next)) {
+      case ScreenCapture::Result::NewFrame:
+        fv = next;
+        haveFrame = dirty = true;
+        break;
+      case ScreenCapture::Result::NoChange: break;
+      case ScreenCapture::Result::Lost:
+      case ScreenCapture::Result::Error:
+        haveFrame = dirty = false;  // fv pointed into the old capture
+        refreshLeft = 0;
+        cap = openCapture();
+        if (!cap) alive = false;
+        break;
+    }
+
+    auto elapsed = Clock::now() - statsStart;
+    if (elapsed >= std::chrono::seconds(1)) {
+      double secs = std::chrono::duration<double>(elapsed).count();
+      setStatus([&](HostStatus& st) {
+        st.fps = frames / secs;
+        st.mbps = bytes * 8 / secs / 1e6;
+      });
+      frames = bytes = 0;
+      statsStart = Clock::now();
+    }
+    auto logElapsed = Clock::now() - logStart;
+    if (cfg_.logStats && logElapsed >= std::chrono::seconds(5)) {
+      double secs = std::chrono::duration<double>(logElapsed).count();
+      logf("  %.1f fps, %.2f Mbit/s", logFrames / secs, logBytes * 8 / secs / 1e6);
+      logFrames = logBytes = 0;
+      logStart = Clock::now();
+    }
+  }
+
+  alive = false;
+  sock.shutdown();
+  inputThread.join();
+  logf("viewer disconnected");
+}
+
+}  // namespace rd

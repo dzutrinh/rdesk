@@ -8,12 +8,15 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
   host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
   video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways, file transfer
-  viewer → host (drop on window / `--send`).
+  viewer → host (drop on window / `--send`), and the `rdesk` GUI app (Dear ImGui v1.92.9 via
+  CMake `FetchContent`) that hosts and views in one window.
   Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
   nvenc/qsv/mf/libx264 streams and decodes correctly; clipboard both directions, no echo
   loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified);
   files: 200 MB byte-identical at ~430 MB/s loopback, Unicode names, duplicates, refusals,
   .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
+  GUI tested on one PC: sharing (connect, live stats, file received, disconnect), viewing
+  (connect, view-only, full screen, disconnect, wrong-password error, recent list).
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
@@ -37,8 +40,11 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
 | `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
 | `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
-| `src/host/main.cpp` | **mostly** | Host loop. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
-| `src/viewer/main.cpp` | yes | SDL3 window, sends input |
+| `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
+| `src/host/main.cpp` | **mostly** | `rdesk-host` CLI. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
+| `src/viewer/viewer_session.*` | yes | `ViewerSession`: connect (blocking, any thread), decode, `update`/`render`/`handleEvent` on the UI thread |
+| `src/viewer/main.cpp` | yes | `rdesk-viewer` CLI |
+| `src/app/main.cpp` | **mostly** | `rdesk` GUI. Hosting is compiled in when the `rdesk_host` target exists (`RDESK_HAS_HOST`) |
 
 ## Build
 
@@ -53,7 +59,8 @@ brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 `CMakeLists.txt` currently only prints a message for `APPLE`; the host target must be added
-there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
+there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as the
+`rdesk_host` static library (like the Windows branch) and the GUI picks it up automatically.
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
@@ -87,7 +94,8 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 2b. `src/host/clipboard_mac.mm`: NSPasteboard has no change notification, so poll
    `changeCount` (~250 ms) on a background thread; read/write `NSPasteboardTypeString`.
    Keep the Windows rules (see below).
-3. `host/main.cpp`: guard Windows-only bits with `#ifdef _WIN32`.
+3. `host/main.cpp` and `app/main.cpp`: guard Windows-only bits with `#ifdef _WIN32`
+   (`app/main.cpp` already does).
 4. CMake: `if(APPLE)` host target with frameworks ScreenCaptureKit, CoreGraphics,
    CoreMedia, CoreVideo, Foundation, ApplicationServices; ARC (`-fobjc-arc`).
 5. Permissions: the host needs **Screen Recording** and **Accessibility** (System Settings →
@@ -102,7 +110,11 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 - C++20, no exceptions in the hot path; functions report failure with `bool` or `Result`.
 - Platform code lives behind the interfaces in `capture.h` / `input.h`; keep `#ifdef`s out of
   shared code where a separate file will do.
-- Testing on one machine: always pass `--view-only`, or injected input feeds back into itself.
+- Testing on one machine: always pass `--view-only` (GUI: tick *View only*), or injected input
+  feeds back into itself.
+- The GUI draws with ImGui inside SDL: forward events to the session only when ImGui doesn't
+  want them (`io.WantCaptureMouse` / `WantCaptureKeyboard`), and destroy the `ViewerSession`
+  before the renderer (it owns a texture).
 - Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.

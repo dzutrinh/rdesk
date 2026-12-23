@@ -9,6 +9,9 @@ window are sent to the host.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
+Three programs are built: **`rdesk`**, the GUI app (Dear ImGui) that does both jobs in one
+window, plus the command-line `rdesk-host` and `rdesk-viewer`, handy for scripts and tests.
+
 ## Security
 
 Connections use a password-authenticated key exchange, **SPAKE2** over ristretto255
@@ -40,6 +43,24 @@ libsodium and FFmpeg DLLs). On macOS:
 `brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg`.
 
 ## Run
+
+### GUI: `rdesk`
+
+One window with two panels:
+
+- **Allow remote control of this computer:** choose a password (a random one is suggested),
+  what the other side may do (control, clipboard, files), then *Start sharing*. It shows the
+  address and password to give out, who is connected, live stats, a *Disconnect them* button,
+  and where received files go (`Downloads\rdesk`, with an *Open* button).
+- **Control a remote computer:** address (`192.168.1.20` or `host:port`), password, *Connect*.
+  The remote screen then fills the window under a toolbar: *Disconnect*, *View only*,
+  *Send files...*, *Full screen*, and live fps/bitrate. Dropping files on the window sends them.
+
+Recent addresses and options are kept in `%APPDATA%\rdesk\rdesk\settings.ini`
+(`~/Library/Application Support/rdesk/rdesk` on macOS). Passwords are never saved.
+Hosting is Windows-only until the macOS host exists; the viewer panel works on both.
+
+### Command line
 
 On the machine to be controlled:
 
@@ -104,7 +125,11 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/host/file_receiver.*` | Receives dropped files (portable) |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
-| `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
+| `src/host/host_server.*` | Host session (accept, auth, stream, input, clipboard, files) as a class |
+| `src/host/main.cpp` | `rdesk-host` CLI on top of `HostServer` |
+| `src/viewer/viewer_session.*` | Viewer session (connect, decode, render, input) as a class |
+| `src/viewer/main.cpp` | `rdesk-viewer` CLI on top of `ViewerSession` |
+| `src/app/main.cpp` | `rdesk` GUI app (Dear ImGui, fetched by CMake) |
 
 Keys travel as USB HID usage codes, so a macOS host only needs its own HID→keycode
 table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm`
@@ -127,4 +152,5 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. ~~Clipboard text sync~~
 7. ~~File transfer, viewer → host (drag and drop)~~
-8. Folders and host → viewer files, multi-monitor, Windows service, GUI front-end
+8. ~~GUI front-end (Dear ImGui)~~
+9. Folders and host → viewer files, multi-monitor, Windows service

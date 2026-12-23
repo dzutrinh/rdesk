@@ -11,6 +11,10 @@ namespace rd {
 
 bool netInit();  // call once at startup (WSAStartup on Windows)
 
+// This machine's LAN IPv4 address (the one used to reach the internet), or "".
+// Sends nothing: it only asks the OS which interface a UDP route would use.
+std::string localIPv4();
+
 class Socket {
  public:
   Socket() = default;
@@ -29,6 +33,8 @@ class Socket {
   void close();
   void shutdown();  // unblocks a thread stuck in recv()
   void setNoDelay();
+  // Waits up to `ms` for incoming data (or a pending accept). Returns false on timeout.
+  bool waitReadable(int ms);
 
   bool sendAll(const void* data, size_t n);
   bool recvAll(void* data, size_t n);
