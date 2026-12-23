@@ -9,6 +9,8 @@
 #include <set>
 #include <vector>
 
+#include "common/clip_transfer.h"
+#include "common/clipfiles.h"
 #include "common/jpeg.h"
 #include "common/paths.h"
 #include "common/video.h"
@@ -150,7 +152,7 @@ void HostServer::acceptLoop() {
 namespace {
 
 void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wantKey,
-               Clipboard* clipboard, FileReceiver& files, bool viewOnly,
+               Clipboard* clipboard, FileReceiver& files, ClipTransfer& clipXfer, bool viewOnly,
                const std::function<void(const char*, size_t)>& note) {
   Msg type;
   std::vector<uint8_t> p;
@@ -158,7 +160,8 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& alive, std::atomic<bool>& wa
   std::set<uint8_t> buttonsDown;
   while (alive && s.recvMessage(type, p)) {
     if (type == Msg::KeyframeRequest) { wantKey = true; continue; }
-    if (files.handle(type, p)) continue;  // refuses by itself when disabled
+    if (files.handle(type, p)) continue;     // refuses by itself when disabled
+    if (clipXfer.handle(type, p)) continue;  // likewise
     if (viewOnly) continue;
     Reader r(p);
     switch (type) {
@@ -274,8 +277,14 @@ void HostServer::serveViewer(Socket& sock) {
     codec = Codec::Jpeg;
   }
 
+  // Files on the clipboard need both the clipboard and file transfer allowed. Where the
+  // OS part doesn't exist yet, the viewer is told so and doesn't offer its files.
+  std::unique_ptr<ClipFiles> clipFiles;
+  if (cfg_.clipboard && cfg_.files && !cfg_.viewOnly) clipFiles = ClipFiles::create();
+  const bool clipFilesOk = clipFiles != nullptr;
   Writer w;
-  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec));
+  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec))
+      .put<uint32_t>(clipFilesOk ? kFeatureClipFiles : 0);
   if (!s.sendMessage(Msg::Welcome, w.data())) return;
 
   char video[128];
@@ -317,8 +326,29 @@ void HostServer::serveViewer(Socket& sock) {
                      cfg_.viewOnly ? "host is view-only" : "host doesn't accept files",
                      [this](const std::string& line) { logf("%s", line.c_str()); });
 
+  // Files copied on either side can be pasted on the other (pulled on paste).
+  auto logLine = [this](const std::string& line) { logf("%s", line.c_str()); };
+  ClipTransfer clipXfer(s, "viewer", clipFilesOk, logLine);
+  if (clipFiles) {
+    ClipFiles::Callbacks cb;
+    cb.onCopy = [&clipXfer](const std::vector<std::filesystem::path>& paths) { clipXfer.announce(paths); };
+    cb.open = clipXfer.opener();
+    cb.log = logLine;
+    if (!clipFiles->start(cb)) {
+      logf("clipboard files unavailable");
+      clipFiles.reset();
+    }
+  }
+  clipXfer.setListHandler([&clipFiles, logLine](uint32_t id, const std::vector<ClipEntry>& entries) {
+    size_t n = 0;
+    for (const auto& e : entries) n += !e.folder;
+    logLine("viewer copied " + std::to_string(n) + " file(s): paste them here to receive them");
+    if (clipFiles) clipFiles->offer(id, entries);
+  });
+
   std::thread inputThread(inputLoop, std::ref(s), std::ref(alive), std::ref(wantKey),
-                          clipboard.get(), std::ref(files), cfg_.viewOnly, std::cref(note));
+                          clipboard.get(), std::ref(files), std::ref(clipXfer), cfg_.viewOnly,
+                          std::cref(note));
 
   // After the screen stops changing, H.264 re-encodes the last image a few
   // times so a blurry frame from a big change sharpens up.
@@ -442,6 +472,8 @@ void HostServer::serveViewer(Socket& sock) {
   alive = false;
   sock.shutdown();
   inputThread.join();
+  clipXfer.close();   // wakes a paste blocked on the clipboard thread...
+  clipFiles.reset();  // ...so this can take our files off the clipboard and stop
   logf("viewer disconnected");
 }
 

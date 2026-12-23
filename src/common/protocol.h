@@ -13,7 +13,8 @@ namespace rd {
 
 constexpr uint16_t kDefaultPort     = 47800;
 constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
-constexpr uint32_t kProtocolVersion = 5;  // 2: SPAKE2 + encryption, 3: H.264, 4: files, 5: cursor
+constexpr uint32_t kProtocolVersion = 6;  // 2: SPAKE2 + encryption, 3: H.264, 4: files, 5: cursor,
+                                          // 6: files on the clipboard
 constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
 
 enum class Msg : uint32_t {
@@ -25,7 +26,7 @@ enum class Msg : uint32_t {
   Confirm     = 6,   // host->viewer: confirmation, stream header
 
   // Encrypted
-  Welcome     = 2,   // host->viewer: u32 width, u32 height, u32 Codec
+  Welcome     = 2,   // host->viewer: u32 width, u32 height, u32 Codec, u32 features (kFeature*)
 
   Frame       = 10,  // host->viewer: u32 width, u32 height, JPEG bytes
   Video       = 11,  // host->viewer: u32 width, u32 height, u8 flags (1 = IDR),
@@ -39,6 +40,10 @@ enum class Msg : uint32_t {
 
   Clipboard   = 30,  // both ways: u32 ClipFormat, data. Text is UTF-8 with
                      // "\n" line endings; each side converts to its OS form.
+  ClipFiles   = 31,  // both ways: files were copied on this side. u32 listId, u32 count,
+                     // count x {u8 flags (1 = folder), u64 size, u16 n, n bytes path}.
+                     // Paths are relative, UTF-8, "/"-separated; a folder precedes
+                     // its contents. Replaces the previous list.
 
   // File transfer, viewer -> host (files dropped on the viewer window).
   FileBegin   = 40,  // viewer->host: u32 id, u64 size, UTF-8 file name (no path)
@@ -47,6 +52,13 @@ enum class Msg : uint32_t {
   FileAck     = 43,  // host->viewer: u32 id, u64 bytes written so far
   FileResult  = 44,  // host->viewer: u32 id, u8 FileStatus, UTF-8 message
 
+  // Pulling a file of the peer's ClipFiles list, when it is pasted (both ways).
+  PullCancel  = 45,  // puller->owner: u32 pullId
+  PullOpen    = 46,  // puller->owner: u32 pullId, u32 listId, u32 index
+  PullData    = 47,  // owner->puller: u32 pullId, up to kFileChunk bytes, in order
+  PullEnd     = 48,  // owner->puller: u32 pullId, u8 FileStatus (Saved = complete), message
+  PullAck     = 49,  // puller->owner: u32 pullId, u64 bytes consumed (flow control)
+
   // Remote mouse pointer (the video doesn't include it).
   CursorPos   = 50,  // host->viewer: u16 x, u16 y (hotspot, normalized 0..65535), u8 visible
   CursorShape = 51,  // host->viewer: u16 width, u16 height, u16 hotX, u16 hotY,
@@ -54,6 +66,9 @@ enum class Msg : uint32_t {
 };
 
 constexpr int kMaxCursorSize = 256;  // pixels, each side
+
+constexpr uint32_t kFeatureClipFiles = 1;  // Welcome: host allows files on the clipboard
+constexpr uint32_t kMaxClipEntries = 20000;  // files + folders in one ClipFiles list
 
 enum class FileStatus : uint8_t {
   Saved = 0,    // message: where it was saved
@@ -122,6 +137,11 @@ class Reader {
   }
   const uint8_t* rest() const { return p_ + pos_; }
   size_t remaining() const { return n_ - pos_; }
+  bool skip(size_t n) {
+    if (n_ - pos_ < n) return false;
+    pos_ += n;
+    return true;
+  }
 
  private:
   const uint8_t* p_;

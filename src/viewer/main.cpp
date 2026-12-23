@@ -29,11 +29,13 @@ struct Options {
 void usage() {
   std::printf(
       "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
-      "                    [--seconds N] [--save last.jpg] [--send FILE]...\n"
+      "                    [--seconds N] [--save last.jpg] [--send FILE]... [--pull-dir DIR]\n"
       "  Drop files on the window to send them to the host. --send FILE does the\n"
       "  same from the command line (repeatable).\n"
       "  --seconds N    quit after N seconds; with --save, handy for tests\n"
-      "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n");
+      "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n"
+      "  --pull-dir DIR save files copied on the host into DIR right away\n"
+      "  Files copied on either side can be pasted on the other (Windows).\n");
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
@@ -49,6 +51,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--seconds" && (v = next())) o.seconds = std::atoi(v);
     else if (a == "--save" && (v = next())) o.savePath = v;
     else if (a == "--send" && (v = next())) o.sendFiles.push_back(v);
+    else if (a == "--pull-dir" && (v = next())) o.cfg.pullDir = v;
     else if (!a.empty() && a[0] != '-' && o.cfg.host.empty()) o.cfg.host = a;
     else { usage(); return false; }
   }

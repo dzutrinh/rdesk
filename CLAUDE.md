@@ -20,6 +20,12 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   Remote cursor (protocol 5): position and shape from DXGI, drawn in view-only mode — checked
   on one PC (arrow and I-beam, scaled with the picture). Control mode (local pointer takes
   the remote shape) only smoke-tested: on one PC the viewer's own cursor feeds back.
+  Files on the clipboard (protocol 6): copy in Explorer on one side, paste on the other;
+  pulled on paste via OLE virtual files. Checked on one PC through real Explorer, both
+  directions: folder tree + 63 MB + empty file + Vietnamese names byte-identical, 1.6 GB
+  byte-identical, killing the serving side mid-paste → no hang, Explorer drops the partial
+  file, our virtual files leave the clipboard. (Shell.Application InvokeVerb("paste") from
+  PowerShell does NOT work as a test driver: it reads the descriptor and stops.)
 - **Done on macOS** (macOS 27, M4 Pro, Apple Clang 21): host, viewer and GUI with the same
   features. Tested on one Mac: login, wrong password, version mismatch, a picture of the whole
   desktop (before H.264 was merged), a test window at 3024×1964 and 30 fps through
@@ -30,6 +36,8 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   buttons, stopping with a viewer connected, viewing, view-only, a dropped file. Remote cursor,
   with a pointer the test controls: shape, position, hidden, on another display; the viewer draws
   it to within half a pixel, and its own pointer takes the remote shape.
+- **Not yet on macOS:** files on the clipboard. `clipfiles_none.cpp` is a stub, so a Mac host
+  doesn't set `kFeatureClipFiles` and a Mac viewer ignores lists, except with `--pull-dir`.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
 - **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
   Mac host answers a request, and a new decoder can start from that picture.
@@ -58,6 +66,10 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
 | `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
 | `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
+| `src/common/clip_transfer.*` | yes | `ClipTransfer`: announce copied files (`ClipFiles`), serve/consume `Pull*` |
+| `src/common/clipfiles.h` | yes | OS clipboard side: `onCopy` (paths copied locally), `offer` (peer's list) |
+| `src/common/clipfiles_win.cpp` | Windows | CF_HDROP detection; OLE data object with FileGroupDescriptorW + FileContents IStreams |
+| `src/common/clipfiles_none.cpp` | other | Stub: `create()` returns nullptr |
 | `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
 | `src/host/main.cpp` | yes | `rdesk-host` CLI; the Windows-only bits are behind `#ifdef _WIN32` |
 | `src/viewer/viewer_session.*` | yes | `ViewerSession`: connect (blocking, any thread), decode, `update`/`render`/`handleEvent` on the UI thread |
@@ -79,7 +91,7 @@ cmake -S . -B build -G Ninja && cmake --build build
 
 ## Contracts every host must keep (the viewer depends on them)
 
-- **Protocol version 5** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 6** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -163,6 +175,14 @@ cmake -S . -B build -G Ninja && cmake --build build
 - Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.
+- Files on the clipboard: copying announces only names/sizes (`ClipFiles`); data moves when
+  pasted (`PullOpen` → `PullData`… → `PullEnd`, acked like dropped files). Owners serve only
+  entries of the list they announced last; pullers run every path component through
+  `sanitizeClipPath()` (tests in `tests/sanitize_test.cpp`). Teardown order matters: call
+  `ClipTransfer::close()` before destroying `ClipFiles`, or a paste blocked in `IStream::Read`
+  on the clipboard thread deadlocks the join. Needs host `files` + `clipboard` (Welcome
+  feature bit `kFeatureClipFiles`). macOS plan: poll NSPasteboard for file URLs; to paste,
+  pull into a temp folder first and put file URLs on the pasteboard (Finder has no lazy paste).
 - Clipboard rules (both platforms, both ends): wire text is UTF-8 with `\n` line endings
   (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
   loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before
