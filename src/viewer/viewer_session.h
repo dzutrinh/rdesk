@@ -17,6 +17,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/clip_transfer.h"
+#include "common/clipfiles.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/secure.h"
@@ -33,6 +35,7 @@ struct ViewerConfig {
   bool viewOnly = false;   // don't send mouse/keyboard
   bool clipboard = true;   // sync clipboard text
   bool logStats = false;   // log fps/bitrate/decode time every 5 s
+  std::string pullDir;     // if set, save files copied on the host here (scripts, tests)
 };
 
 struct ViewerStats {
@@ -85,6 +88,8 @@ class ViewerSession {
 
  private:
   void receiveLoop();
+  void onRemoteFiles(uint32_t listId, const std::vector<ClipEntry>& entries);
+  void pullAll(uint32_t listId, std::vector<ClipEntry> entries);
   void post(Sint32 code);
   void send(Msg m, const Writer& w);
   bool toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const;
@@ -97,10 +102,14 @@ class ViewerSession {
   std::unique_ptr<Socket> sock_;
   std::unique_ptr<SecureChannel> chan_;
   std::unique_ptr<FileSender> files_;
+  std::unique_ptr<ClipTransfer> clipXfer_;
+  std::unique_ptr<ClipFiles> clipFiles_;
+  std::thread pullThread_;
+  std::atomic<bool> pulling_{false};
   std::thread recv_;
   std::atomic<bool> active_{false};
   std::atomic<bool> viewOnly_{false};
-  bool closing_ = false;
+  std::atomic<bool> closing_{false};
   int remoteW_ = 0, remoteH_ = 0;
   Codec codec_ = Codec::H264;
 

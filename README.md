@@ -9,6 +9,13 @@ window are sent to the host.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
+**Files** go both ways. Drop files on the viewer window (or use *Send files...*) to send
+them to the host's `Downloads\rdesk`. Or simply **copy files in Explorer on one side and
+paste them on the other** (folders too): copying only announces names and sizes; the data
+is pulled when you paste, with Explorer's usual progress dialog. Both need the host's
+*Allow file transfer* (and clipboard) option; the host logs every file that leaves it.
+Copy and paste of files works on Windows for now.
+
 The remote mouse pointer isn't part of the video: the host sends its position and shape
 separately. In view-only mode the viewer draws it where it is on the remote screen; while
 you control the remote computer, your own pointer takes the remote shape (I-beam, hand,
@@ -128,6 +135,8 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
 | `src/host/clipboard.h`, `clipboard_win.cpp` | Clipboard interface + Windows listener impl |
 | `src/host/file_receiver.*` | Receives dropped files (portable) |
+| `src/common/clip_transfer.*` | Files on the clipboard: announce lists, pull on paste (portable) |
+| `src/common/clipfiles_win.cpp` | Detects copied files; offers the peer's as virtual files (OLE) |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
 | `src/host/host_server.*` | Host session (accept, auth, stream, input, clipboard, files) as a class |

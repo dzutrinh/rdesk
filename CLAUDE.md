@@ -20,6 +20,12 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   Remote cursor (protocol 5): position and shape from DXGI, drawn in view-only mode — checked
   on one PC (arrow and I-beam, scaled with the picture). Control mode (local pointer takes
   the remote shape) only smoke-tested: on one PC the viewer's own cursor feeds back.
+  Files on the clipboard (protocol 6): copy in Explorer on one side, paste on the other;
+  pulled on paste via OLE virtual files. Checked on one PC through real Explorer, both
+  directions: folder tree + 63 MB + empty file + Vietnamese names byte-identical, 1.6 GB
+  byte-identical, killing the serving side mid-paste → no hang, Explorer drops the partial
+  file, our virtual files leave the clipboard. (Shell.Application InvokeVerb("paste") from
+  PowerShell does NOT work as a test driver: it reads the descriptor and stops.)
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
@@ -43,6 +49,10 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
 | `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
 | `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
+| `src/common/clip_transfer.*` | yes | `ClipTransfer`: announce copied files (`ClipFiles`), serve/consume `Pull*` |
+| `src/common/clipfiles.h` | yes | OS clipboard side: `onCopy` (paths copied locally), `offer` (peer's list) |
+| `src/common/clipfiles_win.cpp` | Windows | CF_HDROP detection; OLE data object with FileGroupDescriptorW + FileContents IStreams |
+| `src/common/clipfiles_none.cpp` | other | Stub: `create()` returns nullptr |
 | `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
 | `src/host/main.cpp` | **mostly** | `rdesk-host` CLI. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
 | `src/viewer/viewer_session.*` | yes | `ViewerSession`: connect (blocking, any thread), decode, `update`/`render`/`handleEvent` on the UI thread |
@@ -67,7 +77,7 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as 
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
-- **Protocol version 5** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 6** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -129,6 +139,14 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks). Define it as 
 - Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.
+- Files on the clipboard: copying announces only names/sizes (`ClipFiles`); data moves when
+  pasted (`PullOpen` → `PullData`… → `PullEnd`, acked like dropped files). Owners serve only
+  entries of the list they announced last; pullers run every path component through
+  `sanitizeClipPath()` (tests in `tests/sanitize_test.cpp`). Teardown order matters: call
+  `ClipTransfer::close()` before destroying `ClipFiles`, or a paste blocked in `IStream::Read`
+  on the clipboard thread deadlocks the join. Needs host `files` + `clipboard` (Welcome
+  feature bit `kFeatureClipFiles`). macOS plan: poll NSPasteboard for file URLs; to paste,
+  pull into a temp folder first and put file URLs on the pasteboard (Finder has no lazy paste).
 - Clipboard rules (both platforms, both ends): wire text is UTF-8 with `\n` line endings
   (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
   loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before

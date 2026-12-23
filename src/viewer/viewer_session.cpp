@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+
+#include "common/paths.h"
 
 #include "common/jpeg.h"
 #include "viewer/file_sender.h"
@@ -86,9 +89,9 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
   Msg type;
   std::vector<uint8_t> payload;
   if (!chan_->recvMessage(type, payload)) { err = "connection closed by host"; return false; }
-  uint32_t w = 0, h = 0, codecId = 0;
+  uint32_t w = 0, h = 0, codecId = 0, features = 0;
   Reader r(payload);
-  if (type != Msg::Welcome || !r.get(w) || !r.get(h) || !r.get(codecId) ||
+  if (type != Msg::Welcome || !r.get(w) || !r.get(h) || !r.get(codecId) || !r.get(features) ||
       codecId > static_cast<uint32_t>(Codec::H264)) {
     err = "unexpected reply from host";
     return false;
@@ -105,6 +108,19 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
     }
     post(kStatus);
   });
+  // Files on the clipboard, both ways, if the host allows file transfer.
+  const bool clipFilesOk = (features & kFeatureClipFiles) && (cfg.clipboard || !cfg.pullDir.empty());
+  clipXfer_ = std::make_unique<ClipTransfer>(*chan_, "host", clipFilesOk, log_);
+  clipXfer_->setListHandler(
+      [this](uint32_t id, const std::vector<ClipEntry>& entries) { onRemoteFiles(id, entries); });
+  if (clipFilesOk && cfg.clipboard && (clipFiles_ = ClipFiles::create())) {
+    ClipFiles::Callbacks cb;
+    ClipTransfer* x = clipXfer_.get();
+    cb.onCopy = [x](const std::vector<std::filesystem::path>& paths) { x->announce(paths); };
+    cb.open = clipXfer_->opener();
+    cb.log = log_;
+    if (!clipFiles_->start(cb)) clipFiles_.reset();
+  }
   {
     std::lock_guard<std::mutex> lock(mu_);
     endReason_.clear();
@@ -129,6 +145,10 @@ void ViewerSession::disconnect() {
   closing_ = true;
   if (sock_) sock_->shutdown();
   if (recv_.joinable()) recv_.join();
+  if (clipXfer_) clipXfer_->close();  // wakes pastes blocked on the clipboard thread
+  clipFiles_.reset();
+  if (pullThread_.joinable()) pullThread_.join();
+  clipXfer_.reset();
   files_.reset();  // before the channel it uses
   chan_.reset();
   sock_.reset();
@@ -156,6 +176,7 @@ void ViewerSession::receiveLoop() {
   auto statsStart = Clock::now(), logStart = Clock::now();
 
   while (ok && chan_->recvMessage(type, payload)) {
+    if (clipXfer_->handle(type, payload)) continue;
     Reader r(payload);
     if (type == Msg::FileAck) {
       uint32_t id = 0;
@@ -298,6 +319,58 @@ void ViewerSession::receiveLoop() {
   }
   active_ = false;
   post(kEnded);
+}
+
+void ViewerSession::onRemoteFiles(uint32_t listId, const std::vector<ClipEntry>& entries) {
+  size_t files = 0;
+  uint64_t total = 0;
+  for (const auto& e : entries)
+    if (!e.folder) { ++files; total += e.size; }
+  char line[160];
+  std::snprintf(line, sizeof line, "host copied %zu file(s), %.1f MB: paste to receive", files, total / 1e6);
+  if (log_) log_(line);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    status_ = line;
+  }
+  post(kStatus);
+  if (clipFiles_) clipFiles_->offer(listId, entries);
+  if (!cfg_.pullDir.empty() && !pulling_.exchange(true)) {
+    if (pullThread_.joinable()) pullThread_.join();
+    pullThread_ = std::thread([this, listId, entries] { pullAll(listId, entries); });
+  }
+}
+
+// --pull-dir: fetch a whole list into a folder (what a paste does, minus the
+// OS clipboard). Paths were sanitized by ClipTransfer; never overwrites.
+void ViewerSession::pullAll(uint32_t listId, std::vector<ClipEntry> entries) {
+  namespace fs = std::filesystem;
+  ClipTransfer::Opener open = clipXfer_->opener();
+  const fs::path root = pathFromUtf8(cfg_.pullDir);
+  size_t ok = 0, failed = 0;
+  for (uint32_t i = 0; i < entries.size() && !closing_; ++i) {
+    const fs::path target = root / pathFromUtf8(entries[i].path);
+    std::error_code ec;
+    if (entries[i].folder) { fs::create_directories(target, ec); continue; }
+    fs::create_directories(target.parent_path(), ec);
+    if (fs::exists(target, ec)) { if (log_) log_("pull: exists, skipped " + entries[i].path); ++failed; continue; }
+    auto reader = open(listId, i);
+    std::ofstream out(target, std::ios::binary);
+    if (!reader || !out) { if (log_) log_("pull: cannot start " + entries[i].path); ++failed; continue; }
+    std::vector<char> buf(64 << 10);
+    long long n;
+    while ((n = reader->read(buf.data(), buf.size())) > 0) out.write(buf.data(), n);
+    out.close();
+    if (n < 0 || !out) {
+      fs::remove(target, ec);
+      if (log_) log_("pull: failed " + entries[i].path + ": " + reader->error());
+      ++failed;
+    } else {
+      ++ok;
+    }
+  }
+  if (log_) log_("pull: " + std::to_string(ok) + " file(s) saved, " + std::to_string(failed) + " failed");
+  pulling_ = false;
 }
 
 bool ViewerSession::toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const {

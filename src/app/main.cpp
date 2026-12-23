@@ -400,7 +400,7 @@ int main(int, char**) {
           ImGui::InputInt("Port", &hostPort);
           ImGui::Checkbox("Let them control the mouse and keyboard", &settings.hostAllowControl);
           ImGui::Checkbox("Sync clipboard", &settings.hostClipboard);
-          ImGui::Checkbox("Accept files", &settings.hostFiles);
+          ImGui::Checkbox("Allow file transfer (drop, copy and paste)", &settings.hostFiles);
           ImGui::Spacing();
           if (ImGui::Button("Start sharing", ImVec2(200 * uiScale, 0))) {
             HostConfig cfg;
@@ -439,7 +439,7 @@ int main(int, char**) {
           ImGui::Spacing();
           ImGui::TextColored(kDim, "%s%s%s", settings.hostAllowControl ? "Control allowed" : "View only",
                              settings.hostClipboard ? ", clipboard sync" : "",
-                             settings.hostFiles && settings.hostAllowControl ? ", accepts files" : "");
+                             settings.hostFiles && settings.hostAllowControl ? ", file transfer" : "");
           if (settings.hostFiles && settings.hostAllowControl && !hs.filesDir.empty()) {
             ImGui::TextColored(kDim, "Received files: %s", hs.filesDir.c_str());
             ImGui::SameLine();

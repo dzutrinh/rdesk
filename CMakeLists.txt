@@ -39,11 +39,18 @@ add_library(rdesk_common STATIC
   src/common/jpeg.cpp
   src/common/secure.cpp
   src/common/video.cpp
+  src/common/clip_transfer.cpp
+  src/host/file_receiver.cpp
 )
+if(WIN32)
+  target_sources(rdesk_common PRIVATE src/common/clipfiles_win.cpp)
+else()
+  target_sources(rdesk_common PRIVATE src/common/clipfiles_none.cpp)
+endif()
 target_include_directories(rdesk_common PUBLIC src)
 target_link_libraries(rdesk_common PUBLIC PkgConfig::TURBOJPEG PkgConfig::SODIUM PkgConfig::FFMPEG)
 if(WIN32)
-  target_link_libraries(rdesk_common PUBLIC ws2_32)
+  target_link_libraries(rdesk_common PUBLIC ws2_32 ole32 shell32 uuid)
   target_compile_definitions(rdesk_common PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -54,7 +61,6 @@ endif()
 if(WIN32)
   add_library(rdesk_host STATIC
     src/host/host_server.cpp
-    src/host/file_receiver.cpp
     src/host/capture_win.cpp
     src/host/input_win.cpp
     src/host/clipboard_win.cpp
@@ -74,7 +80,7 @@ target_link_libraries(rdesk-viewer PRIVATE rdesk_viewer)
 
 # ---- tests --------------------------------------------------------------------
 enable_testing()
-add_executable(rdesk-tests tests/sanitize_test.cpp src/host/file_receiver.cpp)
+add_executable(rdesk-tests tests/sanitize_test.cpp)
 target_link_libraries(rdesk-tests PRIVATE rdesk_common)
 add_test(NAME sanitize COMMAND rdesk-tests)
 

@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <string>
 
+#include "common/clip_transfer.h"
 #include "host/file_receiver.h"
 
 int main() {
@@ -45,6 +46,31 @@ int main() {
       (static_cast<unsigned char>(got[got.size() - 5]) & 0xC0) == 0xC0) {
     std::printf("FAIL: long name -> %zu bytes\n", got.size());
     ++failed;
+  }
+  // Relative paths of copied folders (clipboard files): sanitized per component,
+  // traversal and absolute paths rejected outright.
+  struct PathCase { const char* in; bool ok; const char* want; };
+  const PathCase paths[] = {
+      {"photos", true, "photos"},
+      {"photos/2026/a.jpg", true, "photos/2026/a.jpg"},
+      {"a/b:c/CON.txt", true, "a/b_c/_CON.txt"},
+      {"../evil", false, ""},
+      {"a/../../evil", false, ""},
+      {"a/./b", false, ""},
+      {"/etc/passwd", false, ""},
+      {"a//b", false, ""},
+      {"a/", false, ""},
+      {"", false, ""},
+      {"C:\\Windows\\evil.dll", false, ""},
+      {"a\\..\\b", false, ""},
+  };
+  for (const PathCase& c : paths) {
+    std::string out;
+    bool ok = rd::sanitizeClipPath(c.in, out);
+    if (ok != c.ok || (ok && out != c.want)) {
+      std::printf("FAIL: path \"%s\" -> %d \"%s\"\n", c.in, ok, out.c_str());
+      ++failed;
+    }
   }
   std::printf("%s: %d failure(s)\n", failed ? "FAILED" : "OK", failed);
   return failed ? 1 : 0;
