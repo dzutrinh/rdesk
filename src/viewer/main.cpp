@@ -8,8 +8,10 @@
 #include <memory>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "common/discovery.h"
 #include "common/net.h"
 #include "common/secure.h"
 #include "viewer/viewer_session.h"
@@ -24,6 +26,7 @@ struct Options {
   int seconds = 0;                     // quit after N seconds (0 = run until closed)
   std::string savePath;                // on exit, save the last picture as JPEG
   std::vector<std::string> sendFiles;  // send right after connecting
+  bool find = false;                   // only list the hosts on the network
 };
 
 void usage() {
@@ -31,6 +34,7 @@ void usage() {
       "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
       "                    [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...\n"
       "                    [--paste-limit MB] [--pull-dir DIR]\n"
+      "       rdesk-viewer --find    lists the computers on this network that share their screen\n"
       "  Drop files on the window to send them to the host. --send FILE does the\n"
       "  same from the command line (repeatable).\n"
       "  --no-swap-keys between a Mac and a PC, Cmd and Ctrl trade places; this keeps them\n"
@@ -58,11 +62,31 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--save" && (v = next())) o.savePath = v;
     else if (a == "--send" && (v = next())) o.sendFiles.push_back(v);
     else if (a == "--pull-dir" && (v = next())) o.cfg.pullDir = v;
+    else if (a == "--find") o.find = true;
     else if (!a.empty() && a[0] != '-' && o.cfg.host.empty()) o.cfg.host = a;
     else { usage(); return false; }
   }
-  if (o.cfg.host.empty()) { usage(); return false; }
+  if (o.cfg.host.empty() && !o.find) { usage(); return false; }
   return true;
+}
+
+int findHosts() {
+  HostFinder finder;
+  finder.setActive(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // it asks four times in this time
+  const std::vector<FoundHost> hosts = finder.hosts();
+  for (const FoundHost& h : hosts)
+    std::printf("%-21s %s%s%s\n", h.address().c_str(), h.name.c_str(), h.busy ? "  (in use)" : "",
+                h.version == kProtocolVersion ? "" : "  (incompatible rdesk version)");
+  if (!hosts.empty()) return 0;
+  switch (finder.state()) {
+    case HostFinder::State::Searching: std::fprintf(stderr, "no computer answered\n"); break;
+    case HostFinder::State::NoNetwork: std::fprintf(stderr, "no network connection\n"); break;
+    case HostFinder::State::Blocked:
+      std::fprintf(stderr, "macOS is blocking it: see System Settings > Privacy & Security > Local Network\n");
+      break;
+  }
+  return 1;
 }
 
 }  // namespace
@@ -72,6 +96,7 @@ int main(int argc, char** argv) {
   if (!parseArgs(argc, argv, opt)) return 1;
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!netInit() || !cryptoInit()) { std::fprintf(stderr, "init failed\n"); return 1; }
+  if (opt.find) return findHosts();
   if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
 
   // Must be destroyed (with its texture) before the renderer: see the end of main.

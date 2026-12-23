@@ -1,0 +1,3 @@
+// The first icon in a program is the one Windows shows for it: in Explorer, the taskbar and the window.
+// The number is also how tray_icon_sdl.cpp finds it.
+1 ICON "icon/rdesk.ico"

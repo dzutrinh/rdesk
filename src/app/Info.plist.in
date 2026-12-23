@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Never change it: macOS ties the permissions to this name (and to the signature). -->
+  <key>CFBundleIdentifier</key>
+  <string>io.github.dzutrinh.rdesk</string>
+  <key>CFBundleName</key>
+  <string>rdesk</string>
+  <key>CFBundleExecutable</key>
+  <string>rdesk</string>
+  <key>CFBundleIconFile</key>
+  <string>rdesk</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${PROJECT_VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${PROJECT_VERSION}</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+
+  <!-- macOS shows these when it asks the user for permission. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>rdesk finds the computers on your network that are being shared, and connects to them directly.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Files you receive are saved in the rdesk folder in Downloads. Files you copy from Downloads go to the other computer.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Files you copy or send from the Desktop go to the other computer.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Files you copy or send from Documents go to the other computer.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Files you copy or send from this disk go to the other computer.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Files you copy or send from this network folder go to the other computer.</string>
+</dict>
+</plist>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The icon of rdesk from 48 pixels up; rdesk-small.svg is for less. make_icons.swift turns them into rdesk.icns
+       and rdesk.ico. macOS draws them, and its SVG knows neither filters nor clip-rule="evenodd". -->
+  <defs>
+    <linearGradient id="tile" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#33436F"/><stop offset="1" stop-color="#0D1328"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".3"/><stop offset=".35" stop-color="#fff" stop-opacity=".04"/><stop offset="1" stop-color="#fff" stop-opacity=".06"/></linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#DFE7F8"/></linearGradient>
+    <linearGradient id="screen" x1=".1" y1="0" x2=".9" y2="1"><stop stop-color="#78AEFF"/><stop offset="1" stop-color="#2C5CE0"/></linearGradient>
+    <linearGradient id="pointer" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#A9F8CE"/><stop offset="1" stop-color="#45D28B"/></linearGradient>
+    <clipPath id="gap"><!-- all but the surroundings of the pointer: a hole, because it runs the other way round -->
+      <path d="M0 0H1024V1024H0ZM608.54 352.73A51 51 0 0 0 525.83 401.17L577.85 685.75A51 51 0 0 0 656.12 719.14L818.3 612.04A51 51 0 0 0 822.74 530.21Z"/>
+    </clipPath>
+  </defs>
+  <path fill="url(#tile)" d="M627.36 100c103.83 0 155.75 0 195.41 20.21a185.4 185.4 0 0 1 81.02 81.02c20.21 39.66 20.21 91.58 20.21 195.41V627.36c0 103.83 0 155.75 -20.21 195.41a185.4 185.4 0 0 1 -81.02 81.02c-39.66 20.21 -91.58 20.21 -195.41 20.21H396.64c-103.83 0 -155.75 0 -195.41 -20.21a185.4 185.4 0 0 1 -81.02 -81.02c-20.21 -39.66 -20.21 -91.58 -20.21 -195.41V396.64c0 -103.83 0 -155.75 20.21 -195.41a185.4 185.4 0 0 1 81.02 -81.02c39.66 -20.21 91.58 -20.21 195.41 -20.21Z"/>
+  <path fill="none" stroke="url(#edge)" stroke-width="6" d="M629.16 103c102.15 0 153.23 0 192.25 19.88a182.4 182.4 0 0 1 79.71 79.71c19.88 39.02 19.88 90.09 19.88 192.25V629.16c0 102.15 0 153.23 -19.88 192.25a182.4 182.4 0 0 1 -79.71 79.71c-39.02 19.88 -90.09 19.88 -192.25 19.88H394.84c-102.15 0 -153.23 0 -192.25 -19.88a182.4 182.4 0 0 1 -79.71 -79.71c-19.88 -39.02 -19.88 -90.09 -19.88 -192.25V394.84c0 -102.15 0 -153.23 19.88 -192.25a182.4 182.4 0 0 1 79.71 -79.71c39.02 -19.88 90.09 -19.88 192.25 -19.88Z"/>
+  <g clip-path="url(#gap)">
+    <rect x="208" y="248" width="568" height="412" rx="82" fill="url(#frame)"/>
+    <rect x="256" y="296" width="472" height="316" rx="36" fill="url(#screen)"/>
+    <rect x="468" y="650" width="48" height="90" fill="#E3EAF9"/>
+    <rect x="372" y="728" width="240" height="48" rx="24" fill="#DFE7F8"/>
+  </g>
+  <path fill="url(#pointer)" d="M559.28 395.06A17 17 0 0 1 586.85 378.91L801.05 556.39A17 17 0 0 1 792.67 586.3L696.35 600.46L642.38 685.68A17 17 0 0 1 611.3 679.64Z"/>
+</svg>

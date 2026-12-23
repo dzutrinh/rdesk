@@ -1,9 +1,11 @@
 // Tests for sanitizeFileName: names come from the remote viewer and are untrusted.
-// Also for what else is worked out from a list of copied files.
+// Also for what else is worked out from a list of copied files, and for answers to HostFinder.
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "common/clip_transfer.h"
+#include "common/discovery.h"
 #include "common/paths.h"
 #include "host/file_receiver.h"
 
@@ -78,6 +80,26 @@ int main() {
   const rd::ClipTotal total = rd::clipTotal({{"a", UINT64_MAX, false}, {"b", 6, false}, {"c", 0, true}});
   if (total.files != 2 || total.bytes != UINT64_MAX) {
     std::printf("FAIL: total is %zu files, %llu bytes\n", total.files, static_cast<unsigned long long>(total.bytes));
+    ++failed;
+  }
+  // Anyone on the network can answer when a viewer looks for hosts.
+  rd::FoundHost host, seen;
+  host.id = 7;
+  host.name = "T\xE1\xBA\xA6NG-2 pc";
+  host.port = 47800;
+  host.version = rd::kProtocolVersion;
+  host.busy = true;
+  std::vector<uint8_t> answer = rd::makeAnswer(42, host);
+  bool ok = rd::parseAnswer(answer.data(), answer.size(), 42, seen) && seen.id == 7 && seen.name == host.name &&
+            seen.port == 47800 && seen.version == rd::kProtocolVersion && seen.busy;
+  ok = ok && !rd::parseAnswer(answer.data(), answer.size(), 43, seen);  // meant for someone else
+  for (size_t n = 0; n < answer.size(); ++n) ok = ok && !rd::parseAnswer(answer.data(), n, 42, seen);
+  answer[answer.size() - 3] = 0x1B;  // a name mustn't control the terminal it is printed on
+  ok = ok && rd::parseAnswer(answer.data(), answer.size(), 42, seen) && seen.name == "T\xE1\xBA\xA6NG-2pc";
+  host.name.assign(300, 'x');
+  ok = ok && rd::makeAnswer(42, host).size() <= rd::kFindQuestionSize;
+  if (!ok) {
+    std::printf("FAIL: answers from hosts\n");
     ++failed;
   }
 #ifdef __APPLE__

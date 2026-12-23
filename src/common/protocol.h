@@ -67,6 +67,17 @@ enum class Msg : uint32_t {
 
 constexpr int kMaxCursorSize = 256;  // pixels, each side
 
+// Finding hosts on the local network (common/discovery.h): UDP datagrams over IPv4, in the clear.
+//   Question, broadcast to port kDefaultPort: u32 kMagic, u8 FindMsg, u64 nonce, zeros up to
+//             kFindQuestionSize. No answer is longer, so nobody can use a host to multiply traffic.
+//   Answer,   to the asker only: u32 kMagic, u8 FindMsg, u64 nonce, u64 host id (random, new each
+//             start), u32 kProtocolVersion, u16 TCP port, u8 HostOs, u8 busy, u8 n, n bytes name
+//             (UTF-8). Later versions may add fields at the end.
+enum class FindMsg : uint8_t { Question = 1, Answer = 2 };
+enum class HostOs : uint8_t { Other = 0, Windows = 1, Mac = 2 };
+constexpr size_t kFindQuestionSize = 128;
+constexpr size_t kMaxHostName = 64;  // bytes
+
 constexpr uint32_t kFeatureClipFiles = 1;  // Welcome: host allows files on the clipboard
 constexpr uint32_t kFeatureCmdKey = 2;     // Welcome: the host is a Mac, its shortcuts use Cmd
 constexpr uint32_t kMaxClipEntries = 20000;  // files + folders in one ClipFiles list

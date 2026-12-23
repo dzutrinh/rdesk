@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "common/clipfiles.h"
+#include "common/discovery.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/secure.h"
@@ -31,6 +32,7 @@ struct HostConfig {
   std::string filesDir;   // UTF-8; empty = Downloads/rdesk
   uint64_t pasteLimit = kPasteLimit;  // files copied on the viewer: see ClipFiles::Callbacks
   bool canAsk = false;                // the app shows copiedFiles() and its buttons
+  bool announce = true;   // other computers on the network can list this one (HostFinder)
   bool logStats = false;  // log fps/bitrate every 5 s
 };
 
@@ -40,7 +42,13 @@ struct HostStatus {
   int width = 0, height = 0;
   std::string video;      // e.g. "H.264 (h264_nvenc, 8777 kbps)"
   double fps = 0, mbps = 0;
+  void sessionEnded() { peer.clear(); video.clear(); width = height = 0; fps = mbps = 0; }
+
+  // As long as it is sharing:
   std::string filesDir;   // where received files go (UTF-8)
+  std::string warning;    // what doesn't work and how to fix it (several lines), or empty
+  std::string name;       // how other computers list this one; empty if they can't
+  uint64_t id = 0;        // its FoundHost::id
 };
 
 // A random 8-character password without look-alike characters (~40 bits).
@@ -79,6 +87,7 @@ class HostServer {
   HostConfig cfg_;
   PasswordSecret secret_{};
   Socket listener_;
+  HostAnnouncer announcer_;
   std::thread thread_;
   std::atomic<bool> running_{false};
   int failures_ = 0;  // consecutive wrong passwords

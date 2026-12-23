@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "common/paths.h"
+#include "common/utf8.h"
 
 namespace fs = std::filesystem;
 
@@ -13,28 +14,6 @@ namespace {
 constexpr size_t kMaxActive = 4;
 constexpr size_t kMaxNameBytes = 200;
 constexpr uint64_t kSpaceMargin = 64ull << 20;  // keep 64 MiB free
-
-// Replaces bytes that aren't valid UTF-8 with '_'.
-std::string validUtf8(const std::string& s) {
-  std::string out;
-  size_t i = 0;
-  while (i < s.size()) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
-    bool ok = len > 0 && i + len <= s.size();
-    for (size_t k = 1; ok && k < len; ++k)
-      ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
-    if (ok && len == 2 && c < 0xC2) ok = false;  // overlong
-    if (ok) {
-      out.append(s, i, len);
-      i += len;
-    } else {
-      out += '_';
-      ++i;
-    }
-  }
-  return out;
-}
 
 bool isReservedWindowsName(const std::string& name) {
   std::string stem = name.substr(0, name.find('.'));
@@ -52,13 +31,6 @@ void splitExt(const std::string& name, std::string& stem, std::string& ext) {
   size_t dot = name.rfind('.');
   if (dot == std::string::npos || dot == 0) { stem = name; ext.clear(); }
   else { stem = name.substr(0, dot); ext = name.substr(dot); }
-}
-
-// Cuts to at most n bytes without splitting a UTF-8 sequence.
-std::string cutUtf8(const std::string& s, size_t n) {
-  if (s.size() <= n) return s;
-  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
-  return s.substr(0, n);
 }
 
 }  // namespace

@@ -194,9 +194,8 @@ bool checkAccess(std::string& err) {
   // Shows the system prompt the first time and adds the app to the list in Settings.
   NSDictionary* prompt = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt : @YES};
   if (AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)prompt)) return true;
-  err = "Accessibility permission is missing, so remote mouse and keyboard input won't work.\n"
-        "  1. Open System Settings > Privacy & Security > Accessibility.\n"
-        "  2. Turn it on for " + permissionApp() + ".\n"
+  err = "Accessibility permission is missing, so remote mouse and keyboard input won't work.\n" +
+        permissionSteps("Accessibility") +
         "  3. Start sharing again. (Not needed for view-only sharing.)";
   return false;
 }

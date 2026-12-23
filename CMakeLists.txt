@@ -45,6 +45,7 @@ add_library(rdesk_common STATIC
   src/common/secure.cpp
   src/common/video.cpp
   src/common/clip_transfer.cpp
+  src/common/discovery.cpp
   src/host/file_receiver.cpp
 )
 if(WIN32)
@@ -120,9 +121,39 @@ target_link_libraries(rdesk-tests PRIVATE rdesk_common)
 add_test(NAME sanitize COMMAND rdesk-tests)
 
 # ---- rdesk: the GUI app (share this computer + control others) ----------------
-add_executable(rdesk WIN32 src/app/main.cpp)
+add_executable(rdesk WIN32 MACOSX_BUNDLE
+  src/app/main.cpp src/app/home.cpp src/app/settings.cpp src/app/ui.cpp)
 target_link_libraries(rdesk PRIVATE rdesk_viewer imgui)
+if(APPLE)
+  # rdesk.app: with an identity of its own, it gets its own permissions instead of Terminal's.
+  set(RDESK_SIGN_IDENTITY "-" CACHE STRING
+      "Certificate in the keychain that signs rdesk.app. \"-\" signs without one: then macOS wants every new build approved again")
+  set(plist ${CMAKE_CURRENT_BINARY_DIR}/Info.plist)
+  set(icon ${CMAKE_CURRENT_SOURCE_DIR}/src/app/icon/rdesk.icns)
+  configure_file(src/app/Info.plist.in ${plist})
+  set_target_properties(rdesk PROPERTIES MACOSX_BUNDLE_INFO_PLIST ${plist} LINK_DEPENDS "${plist};${icon}")
+  add_custom_command(TARGET rdesk POST_BUILD
+    # CMake writes it too, but not again after someone moved the app to Applications.
+    COMMAND ${CMAKE_COMMAND} -E copy ${plist} $<TARGET_BUNDLE_CONTENT_DIR:rdesk>
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_BUNDLE_CONTENT_DIR:rdesk>/Resources
+    COMMAND ${CMAKE_COMMAND} -E copy ${icon} $<TARGET_BUNDLE_CONTENT_DIR:rdesk>/Resources
+    # A half-signed app must not stay behind: Ninja could take it for finished.
+    COMMAND sh -c "codesign --force --sign \"$1\" \"$2\" || { rm -rf \"$2\"; exit 1; }"
+            sign ${RDESK_SIGN_IDENTITY} $<TARGET_BUNDLE_DIR:rdesk>
+    COMMENT "Signing rdesk.app" VERBATIM)
+elseif(WIN32)
+  target_sources(rdesk PRIVATE src/app/rdesk.rc)  # the icon
+  set_source_files_properties(src/app/rdesk.rc PROPERTIES
+    OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/app/icon/rdesk.ico)
+endif()
 if(TARGET rdesk_host)
+  target_sources(rdesk PRIVATE src/app/tray.cpp)
+  if(APPLE)
+    target_sources(rdesk PRIVATE src/app/tray_icon_mac.mm)
+    target_compile_options(rdesk PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  else()
+    target_sources(rdesk PRIVATE src/app/tray_icon_sdl.cpp)
+  endif()
   target_link_libraries(rdesk PRIVATE rdesk_host)
   target_compile_definitions(rdesk PRIVATE RDESK_HAS_HOST=1)
 else()

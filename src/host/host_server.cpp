@@ -95,22 +95,32 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
   if (!listener_.valid()) return false;
 
   failures_ = 0;
+  std::string findErr;
+  const auto busy = [this] { return status().state == HostStatus::State::Connected; };
+  if (cfg_.announce && !announcer_.start(cfg_.port, busy, findErr))
+    logf("other computers can't find this one by themselves: %s", findErr.c_str());
   std::filesystem::path filesDir = filesFolder(cfg_);
   setStatus([&](HostStatus& s) {
     s = HostStatus{};
     s.state = HostStatus::State::Listening;
     s.filesDir = pathToUtf8(filesDir.make_preferred());
+    s.warning = inputErr;
+    s.name = announcer_.name();
+    s.id = announcer_.id();
   });
   running_ = true;
   thread_ = std::thread([this] { acceptLoop(); });
   logf("listening on port %u (encrypted: SPAKE2 + XChaCha20-Poly1305)%s", cfg_.port,
        cfg_.viewOnly ? ", view-only" : "");
+  if (!announcer_.name().empty())
+    logf("other computers on this network can find this one as %s", announcer_.name().c_str());
   return true;
 }
 
 void HostServer::stop() {
   if (!running_ && !thread_.joinable()) return;
   running_ = false;
+  announcer_.stop();
   cv_.notify_all();
   disconnect();
   if (thread_.joinable()) thread_.join();
@@ -154,10 +164,8 @@ void HostServer::acceptLoop() {
       std::lock_guard<std::mutex> lock(mu_);
       session_ = nullptr;
       if (status_.state == HostStatus::State::Connected || !status_.peer.empty()) {
-        std::string dir = status_.filesDir;
-        status_ = HostStatus{};
+        status_.sessionEnded();
         status_.state = running_ ? HostStatus::State::Listening : HostStatus::State::Stopped;
-        status_.filesDir = dir;
       }
     }
   }

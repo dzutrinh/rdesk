@@ -353,10 +353,9 @@ std::unique_ptr<ScreenCapture> ScreenCapture::create() { return std::make_unique
 bool ScreenCapture::checkAccess(std::string& err) {
   // The request shows the system prompt the first time and adds the app to the list in Settings.
   if (CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()) return true;
-  err = "Screen Recording permission is missing, so this screen can't be shared.\n"
-        "  1. Open System Settings > Privacy & Security > Screen & System Audio Recording.\n"
-        "  2. Turn it on for " + permissionApp() + ".\n"
-        "  3. Quit and reopen that app, then start sharing again.";
+  err = "Screen Recording permission is missing, so this screen can't be shared.\n" +
+        permissionSteps("Screen & System Audio Recording") +
+        "  3. Quit and reopen " + permissionApp() + ", then start sharing again.";
   return false;
 }
 
