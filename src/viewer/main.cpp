@@ -29,9 +29,11 @@ struct Options {
 void usage() {
   std::printf(
       "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
-      "                    [--seconds N] [--save last.jpg] [--send FILE]... [--pull-dir DIR]\n"
+      "                    [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...\n"
+      "                    [--pull-dir DIR]\n"
       "  Drop files on the window to send them to the host. --send FILE does the\n"
       "  same from the command line (repeatable).\n"
+      "  --no-swap-keys between a Mac and a PC, Cmd and Ctrl trade places; this keeps them\n"
       "  --seconds N    quit after N seconds; with --save, handy for tests\n"
       "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n"
       "  --pull-dir DIR save files copied on the host into DIR right away\n"
@@ -47,6 +49,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--password" && (v = next())) o.cfg.password = v;
     else if (a == "--view-only") o.cfg.viewOnly = true;
     else if (a == "--no-clipboard") o.cfg.clipboard = false;
+    else if (a == "--no-swap-keys") o.cfg.swapKeys = false;
     else if (a == "--stats") o.cfg.logStats = true;
     else if (a == "--seconds" && (v = next())) o.seconds = std::atoi(v);
     else if (a == "--save" && (v = next())) o.savePath = v;
@@ -73,6 +76,8 @@ int main(int argc, char** argv) {
       [](const std::string& line) { std::printf("%s\n", line.c_str()); });
   std::string err;
   if (!session->connect(opt.cfg, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  if (session->keysDiffer() && session->swapKeys() && !opt.cfg.viewOnly)
+    std::printf("Cmd and Ctrl trade places (--no-swap-keys to keep them)\n");
 
   // Initial window: remote size, scaled down to fit 85% of the usable desktop.
   int winW = session->remoteWidth(), winH = session->remoteHeight();

@@ -282,9 +282,11 @@ void HostServer::serveViewer(Socket& sock) {
   std::unique_ptr<ClipFiles> clipFiles;
   if (cfg_.clipboard && cfg_.files && !cfg_.viewOnly) clipFiles = ClipFiles::create();
   const bool clipFilesOk = clipFiles != nullptr;
+  uint32_t features = 0;
+  if (clipFilesOk) features |= kFeatureClipFiles;
+  if (input::shortcutsUseCmd()) features |= kFeatureCmdKey;
   Writer w;
-  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec))
-      .put<uint32_t>(clipFilesOk ? kFeatureClipFiles : 0);
+  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec)).put(features);
   if (!s.sendMessage(Msg::Welcome, w.data())) return;
 
   char video[128];

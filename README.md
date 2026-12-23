@@ -109,8 +109,15 @@ On the controlling machine:
 
 ```
 rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
-             [--seconds N] [--save last.jpg] [--send FILE]...
+             [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...
 ```
+
+**Keys:** shortcuts work as on the computer you're sitting at. When only one of the two is a
+Mac, Cmd and Ctrl trade places: Cmd+C on the Mac copies on the PC, Ctrl+C on the PC copies on
+the Mac. To send the keys as they are, for example Ctrl+C to the Mac's Terminal, untick *Swap
+Cmd/Ctrl* in the toolbar (`--no-swap-keys`); Cmd is then the Windows key. While a Mac controls
+another computer, Cmd+Q, Cmd+W, Cmd+M and Cmd+H go there too, instead of quitting, closing,
+minimizing or hiding the viewer.
 
 **Clipboard:** copied text (UTF-8, up to 8 MiB) syncs in both directions while connected;
 what was on either clipboard before connecting isn't sent. `--no-clipboard` on either side
@@ -153,6 +160,7 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/common/clip_transfer.*` | Files on the clipboard: announce lists, pull on paste (portable) |
 | `src/common/clipfiles_win.cpp` | Detects copied files; offers the peer's as virtual files (OLE) |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
+| `src/viewer/menu_keys*` | Keeps Cmd+Q, Cmd+W... from the viewer's own menu (macOS) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
 | `src/host/host_server.*` | Host session (accept, auth, stream, input, clipboard, files) as a class |
 | `src/host/main.cpp` | `rdesk-host` CLI on top of `HostServer` |
@@ -160,7 +168,8 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/viewer/main.cpp` | `rdesk-viewer` CLI on top of `ViewerSession` |
 | `src/app/main.cpp` | `rdesk` GUI app (Dear ImGui, fetched by CMake) |
 
-Keys travel as USB HID usage codes; each host maps them to its own key codes.
+Keys travel as USB HID usage codes; each host maps them to its own key codes. The viewer swaps
+Cmd and Ctrl before sending, if the host says it is a Mac and the viewer isn't, or the reverse.
 
 ## Known limitations
 
@@ -168,7 +177,8 @@ Keys travel as USB HID usage codes; each host maps them to its own key codes.
 - H.264 decoding is in software (fine up to ~4K); no hardware decode yet.
 - No NAT traversal: host must be reachable directly by IP.
 - Windows: UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
-- System shortcuts (Alt+Tab, Win key) are handled by the viewer's OS.
+- System shortcuts (Alt+Tab and the Win key; Cmd+Tab and Cmd+Space on a Mac) are handled by the
+  viewer's OS.
 
 ## Roadmap
 

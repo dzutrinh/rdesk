@@ -62,7 +62,7 @@ struct Settings {
   uint16_t hostPort = kDefaultPort;
   bool hostAllowControl = true, hostClipboard = true, hostFiles = true;
   std::string filesDir;  // empty = Downloads/rdesk
-  bool viewOnly = false, viewerClipboard = true;
+  bool viewOnly = false, viewerClipboard = true, swapKeys = true;
 };
 
 std::filesystem::path settingsPath() {
@@ -87,6 +87,7 @@ void loadSettings(Settings& s) {
     else if (k == "files_dir") s.filesDir = v;
     else if (k == "view_only") s.viewOnly = v == "1";
     else if (k == "viewer_clipboard") s.viewerClipboard = v == "1";
+    else if (k == "swap_keys") s.swapKeys = v == "1";
   }
   if (s.hostPort == 0) s.hostPort = kDefaultPort;
 }
@@ -100,7 +101,8 @@ void saveSettings(const Settings& s) {
       << "host_files=" << s.hostFiles << "\n"
       << "files_dir=" << s.filesDir << "\n"
       << "view_only=" << s.viewOnly << "\n"
-      << "viewer_clipboard=" << s.viewerClipboard << "\n";
+      << "viewer_clipboard=" << s.viewerClipboard << "\n"
+      << "swap_keys=" << s.swapKeys << "\n";
 }
 
 // "host", "host:port" -> host, port
@@ -254,6 +256,7 @@ int main(int, char**) {
     cfg.password = viewerPassword;
     cfg.viewOnly = settings.viewOnly;
     cfg.clipboard = settings.viewerClipboard;
+    cfg.swapKeys = settings.swapKeys;
     connectError.clear();
     endMessage.clear();
     connectedTo = address;
@@ -346,6 +349,15 @@ int main(int, char**) {
         ImGui::SameLine();
         bool vo = session->viewOnly();
         if (ImGui::Checkbox("View only", &vo)) session->setViewOnly(vo);
+        if (session->keysDiffer() && !vo) {  // one of the two computers is a Mac
+          ImGui::SameLine();
+          if (ImGui::Checkbox("Swap Cmd/Ctrl", &settings.swapKeys)) {
+            session->setSwapKeys(settings.swapKeys);
+            saveSettings(settings);
+          }
+          ImGui::SetItemTooltip("On: shortcuts work as on this computer.\n"
+                                "Off: Ctrl stays Ctrl, and Cmd is the Windows key.");
+        }
         ImGui::SameLine();
         if (ImGui::Button("Send files...")) SDL_ShowOpenFileDialog(onFilesPicked, &picked, window, nullptr, 0, nullptr, true);
         ImGui::SameLine();

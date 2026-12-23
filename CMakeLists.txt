@@ -97,6 +97,13 @@ endif()
 # ---- viewer: the machine doing the controlling -------------------------------
 add_library(rdesk_viewer STATIC src/viewer/viewer_session.cpp src/viewer/file_sender.cpp)
 target_link_libraries(rdesk_viewer PUBLIC rdesk_common SDL3::SDL3)
+if(APPLE)
+  target_sources(rdesk_viewer PRIVATE src/viewer/menu_keys_mac.mm)
+  target_compile_options(rdesk_viewer PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk_viewer PUBLIC "-framework AppKit")
+else()
+  target_sources(rdesk_viewer PRIVATE src/viewer/menu_keys_none.cpp)
+endif()
 add_executable(rdesk-viewer src/viewer/main.cpp)
 target_link_libraries(rdesk-viewer PRIVATE rdesk_viewer)
 

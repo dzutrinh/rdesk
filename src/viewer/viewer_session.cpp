@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 #include "common/paths.h"
 
 #include "common/jpeg.h"
 #include "viewer/file_sender.h"
+#include "viewer/menu_keys.h"
 
 using Clock = std::chrono::steady_clock;
 
@@ -31,6 +33,7 @@ ViewerSession::ViewerSession(Log log) : log_(std::move(log)) { sdlEventType(); }
 
 ViewerSession::~ViewerSession() {
   disconnect();
+  keepCmdKeysFromMenu(nullptr);
   restoreLocalCursor();
   if (localCur_) SDL_DestroyCursor(localCur_);
   if (curTex_) SDL_DestroyTexture(curTex_);
@@ -67,6 +70,11 @@ void ViewerSession::setViewOnly(bool v) {
   viewOnly_ = v;
 }
 
+void ViewerSession::setSwapKeys(bool v) {
+  releaseInput();  // keys held now were pressed under the old rule
+  swapKeys_ = v;
+}
+
 void ViewerSession::sendFile(const std::string& utf8Path) {
   if (files_) files_->enqueue(utf8Path);
 }
@@ -99,6 +107,10 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
   remoteW_ = static_cast<int>(w);
   remoteH_ = static_cast<int>(h);
   codec_ = static_cast<Codec>(codecId);
+  const bool hostUsesCmd = features & kFeatureCmdKey;
+  const bool weUseCmd = std::strcmp(SDL_GetPlatform(), "macOS") == 0;
+  keysDiffer_ = hostUsesCmd != weUseCmd;
+  swapKeys_ = cfg.swapKeys;
 
   files_ = std::make_unique<FileSender>(*chan_, [this](const std::string& line) {
     if (log_) log_(line);
@@ -385,10 +397,25 @@ bool ViewerSession::toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const
   return true;
 }
 
+// The key to press on the host. Between a Mac and a PC, Cmd (the Windows key on a PC) and Ctrl
+// trade places, so that a shortcut typed the way this computer does it works on the other.
+uint16_t ViewerSession::remoteKey(int scancode) const {
+  if (keysDiffer_ && swapKeys_) {
+    switch (scancode) {
+      case SDL_SCANCODE_LCTRL: return SDL_SCANCODE_LGUI;
+      case SDL_SCANCODE_RCTRL: return SDL_SCANCODE_RGUI;
+      case SDL_SCANCODE_LGUI: return SDL_SCANCODE_LCTRL;
+      case SDL_SCANCODE_RGUI: return SDL_SCANCODE_RCTRL;
+      default: break;
+    }
+  }
+  return static_cast<uint16_t>(scancode);
+}
+
 void ViewerSession::releaseInput() {
   for (int sc : keysDown_) {
     Writer w;
-    w.put(static_cast<uint16_t>(sc)).put<uint8_t>(0);
+    w.put(remoteKey(sc)).put<uint8_t>(0);
     send(Msg::Key, w);
   }
   keysDown_.clear();
@@ -478,12 +505,12 @@ bool ViewerSession::handleEvent(const SDL_Event& ev, bool pointerAllowed, bool k
     }
     case SDL_EVENT_KEY_DOWN:
       if (!keyboardAllowed) return false;
-      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(1); send(Msg::Key, w); }
+      { Writer w; w.put(remoteKey(ev.key.scancode)).put<uint8_t>(1); send(Msg::Key, w); }
       keysDown_.insert(ev.key.scancode);
       return true;
     case SDL_EVENT_KEY_UP:
       if (!keysDown_.erase(ev.key.scancode)) return false;  // release only what we pressed
-      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(0); send(Msg::Key, w); }
+      { Writer w; w.put(remoteKey(ev.key.scancode)).put<uint8_t>(0); send(Msg::Key, w); }
       return true;
     default:
       return false;
@@ -556,7 +583,9 @@ bool ViewerSession::update(SDL_Renderer* r) {
     }
     if (localCur_) localCurScale_ = 0;  // rebuild the local cursor too
   }
-  applyLocalCursor(SDL_GetWindowPixelDensity(SDL_GetRenderWindow(r)));
+  SDL_Window* window = SDL_GetRenderWindow(r);
+  applyLocalCursor(SDL_GetWindowPixelDensity(window));
+  keepCmdKeysFromMenu(active_ && !viewOnly_ ? window : nullptr);
   return changed;
 }
 

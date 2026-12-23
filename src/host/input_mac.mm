@@ -201,6 +201,8 @@ bool checkAccess(std::string& err) {
   return false;
 }
 
+bool shortcutsUseCmd() { return true; }
+
 void mouseMove(uint16_t nx, uint16_t ny) {
   findPointer();
   const CGRect screen = CGDisplayBounds(CGMainDisplayID());  // points, not pixels

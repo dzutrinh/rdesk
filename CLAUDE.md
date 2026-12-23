@@ -35,7 +35,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   and scrolling. GUI, driven by a script: missing permissions, sharing (also minimized), Copy
   buttons, stopping with a viewer connected, viewing, view-only, a dropped file. Remote cursor,
   with a pointer the test controls: shape, position, hidden, on another display; the viewer draws
-  it to within half a pixel, and its own pointer takes the remote shape.
+  it to within half a pixel, and its own pointer takes the remote shape. Cmd and Ctrl trade
+  places between a Mac and a PC: checked with real key events in all four combinations, but
+  with the PC side played by the same program on the Mac.
 - **Not yet on macOS:** files on the clipboard. `clipfiles_none.cpp` is a stub, so a Mac host
   doesn't set `kFeatureClipFiles` and a Mac viewer ignores lists, except with `--pull-dir`.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
@@ -73,6 +75,9 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
 | `src/host/main.cpp` | yes | `rdesk-host` CLI; the Windows-only bits are behind `#ifdef _WIN32` |
 | `src/viewer/viewer_session.*` | yes | `ViewerSession`: connect (blocking, any thread), decode, `update`/`render`/`handleEvent` on the UI thread |
+| `src/viewer/menu_keys.h` | yes | `keepCmdKeysFromMenu()`: Cmd+Q, Cmd+W... go to the host, not to the viewer's own menu |
+| `src/viewer/menu_keys_mac.mm` | macOS | `NSEvent` monitor that drops them after SDL has seen them |
+| `src/viewer/menu_keys_none.cpp` | other | Does nothing: SDL adds a menu only on macOS |
 | `src/viewer/main.cpp` | yes | `rdesk-viewer` CLI |
 | `src/app/main.cpp` | yes | `rdesk` GUI. Hosting is compiled in when the `rdesk_host` target exists (`RDESK_HAS_HOST`) |
 
@@ -108,7 +113,9 @@ Dear ImGui is fetched with git at configure time (network needed once).
 - **Keys:** `key(hidUsage, down)` gets **USB HID usage IDs** (same numbers as `SDL_Scancode`),
   mapped by `buildKeyTable()` in each `input_*` file. Modifiers 0xE0–0xE7:
   Ctrl/Shift/Alt(Option)/GUI(Cmd). On macOS every event must carry the modifier flags, or
-  shortcuts like Cmd+C won't register.
+  shortcuts like Cmd+C won't register. A Mac host sets `kFeatureCmdKey` in `Welcome`
+  (`input::shortcutsUseCmd()`); the viewer then swaps Cmd and Ctrl if it isn't a Mac itself, and
+  also in the opposite case. The host never swaps.
 - **Cursor:** the capture must not include the pointer; instead `cursor()` returns a
   `CursorState` that `grab()` keeps current: hotspot position normalized 0..65535 over the
   captured image, `visible`, and the shape as straight-alpha BGRA (≤ 256 px, `CursorShape`) in
@@ -161,16 +168,16 @@ Dear ImGui is fetched with git at configure time (network needed once).
   `+[NSPasteboard generalPasteboard]` to a named pasteboard. `SDL_VIDEO_DRIVER=dummy` runs the
   viewer without a window and without the real clipboard. Pass `--files-dir`. Run such captures
   one at a time: of two that start together, macOS refuses both ("declined TCCs", -3801).
+- **Testing keys in the viewer** without taking the user's focus: send SDL's window an
+  `NSWindowDidBecomeKeyNotification` (without the focus SDL drops key-downs), then post real
+  `NSEvent`s with `[NSApp postEvent:atStart:]`. ImGui then reads the real pointer position, so
+  override `SDL_GetGlobalMouseState` too.
 
 ## macOS: what is left
 
 The first plan (viewer and GUI, then the host) is done, except for this:
 
-1. **Cmd vs Ctrl:** keys travel as HID usages, so Cmd+C on a Mac viewer arrives on Windows as
-   Win+C, and a Windows viewer needs the Windows key for the Mac's Cmd+C. Decide (ask the user)
-   whether the viewer should map Cmd↔Ctrl when the two sides differ; that needs the host's OS in
-   `Welcome` (protocol bump) or a viewer option.
-2. **Files on the clipboard:** `src/common/clipfiles_mac.mm`, for the host *and* the viewer.
+1. **Files on the clipboard:** `src/common/clipfiles_mac.mm`, for the host *and* the viewer.
    Detect copies by polling `changeCount` for `NSPasteboardTypeFileURL` items → `onCopy(paths)`.
    Finder has no lazy "virtual file" paste (file promises exist only for drag and drop), so
    `offer()` must download first: pull the list with `open` into a per-list temp folder (e.g.
@@ -182,16 +189,16 @@ The first plan (viewer and GUI, then the host) is done, except for this:
    (one thread; in the GUI the main one, never waited for) applies here too. In CMake, use it
    instead of `clipfiles_none.cpp` in `rdesk_common` and link AppKit there; the feature bit and
    the GUI's wording follow `ClipFiles::create()` by themselves.
-3. **App bundle for the GUI:** started from Terminal, `rdesk` uses Terminal's permissions. To
+2. **App bundle for the GUI:** started from Terminal, `rdesk` uses Terminal's permissions. To
    have its own it needs `MACOSX_BUNDLE`, an `Info.plist` with a fixed bundle id, and a stable
    signing identity: macOS ties the grant to the code signature, so ad-hoc re-signed rebuilds
    can lose it and must be re-approved.
-4. **Tests between two machines,** in both directions, after a rebuild on Windows: real mouse and
-   keyboard (drags, double clicks, shortcuts, non-US keys; scrolling 1 line per notch on the Mac
-   may turn out too slow), clipboard with Vietnamese and multi-line text, dropped files and
-   *Send files...*, remote cursor shapes. They are also the first real test of everything marked
-   "one PC" in Status.
-5. **On the Mac host while connected:** change the resolution, let the display sleep, and stop
+3. **Tests between two machines,** in both directions, after a rebuild on Windows: real mouse and
+   keyboard (drags, double clicks, shortcuts with Cmd and Ctrl swapped and not, non-US keys;
+   scrolling 1 line per notch on the Mac may turn out too slow), clipboard with Vietnamese and
+   multi-line text, dropped files and *Send files...*, remote cursor shapes. They are also the
+   first real test of everything marked "one PC" in Status.
+4. **On the Mac host while connected:** change the resolution, let the display sleep, and stop
    the sharing from the menu bar (the viewer should be disconnected).
 
 ## Conventions

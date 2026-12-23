@@ -10,6 +10,9 @@ namespace rd::input {
 // what to do. Call once at startup.
 bool checkAccess(std::string& err);
 
+// True on macOS: shortcuts use Cmd there, not Ctrl. The viewer swaps the two if its OS differs.
+bool shortcutsUseCmd();
+
 // Normalized coordinates on the captured (primary) display: 0..65535.
 void mouseMove(uint16_t nx, uint16_t ny);
 // button: 1=left 2=middle 3=right 4=X1 5=X2
