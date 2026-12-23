@@ -82,6 +82,8 @@ const std::array<uint16_t, 256> kKeyTable = buildKeyTable();
 
 }  // namespace
 
+bool checkAccess(std::string&) { return true; }  // no permission needed
+
 void mouseMove(uint16_t nx, uint16_t ny) {
   // Without MOUSEEVENTF_VIRTUALDESK, absolute coordinates map onto the
   // primary monitor, which is the one we capture.

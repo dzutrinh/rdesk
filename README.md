@@ -1,11 +1,11 @@
 # rdesk — remote desktop prototype
 
-A cross-platform remote-desktop tool (Windows first, macOS next).
+A cross-platform remote-desktop tool for Windows and macOS.
 
-**Current state:** LAN-only, encrypted. The host captures the primary screen with DXGI
-Desktop Duplication, encodes JPEG frames (libjpeg-turbo), and streams them over TCP.
-The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
-injects with `SendInput`.
+**Current state:** LAN-only, encrypted. The host captures the primary screen (DXGI Desktop
+Duplication on Windows, ScreenCaptureKit on macOS), encodes JPEG frames (libjpeg-turbo),
+and streams them over TCP. The viewer (SDL3) displays them and sends mouse/keyboard input
+back, which the host injects with `SendInput` or Quartz events.
 
 ## Security
 
@@ -34,7 +34,15 @@ cmake --build build
 ```
 
 The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg and
-libsodium DLLs). On macOS: `brew install cmake ninja sdl3 jpeg-turbo libsodium pkg-config`.
+libsodium DLLs).
+
+## Build (macOS 12.3 or later, Apple Clang)
+
+```sh
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium
+cmake -S . -B build -G Ninja
+cmake --build build
+```
 
 ## Run
 
@@ -46,6 +54,12 @@ rdesk-host [--password P] [--port 47800] [--fps 30] [--quality 70] [--view-only]
 
 If `--password` is omitted a random 8-character one is printed. Windows Firewall asks
 once whether to allow `rdesk-host` on the network; allow **private** networks only.
+
+On macOS, the app you start `rdesk-host` from (for example Terminal) needs two permissions
+under System Settings > Privacy & Security: **Screen & System Audio Recording**, and
+**Accessibility** for remote input (not needed with `--view-only`). macOS asks on the first
+run. Turn them on, quit and reopen that app, then start `rdesk-host` again. A terminal built
+into another app, such as an editor, needs them for that app, not for Terminal.
 
 On the controlling machine:
 
@@ -63,20 +77,19 @@ rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--save first.j
 | `src/common/net.*` | Portable TCP sockets (Winsock / BSD) |
 | `src/common/jpeg.*` | JPEG codec (temporary) |
 | `src/common/secure.*` | SPAKE2 handshake + encrypted channel |
-| `src/host/capture.h`, `capture_win.cpp` | Screen capture interface + DXGI impl |
-| `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
+| `src/host/capture.h`, `capture_win.cpp`, `capture_mac.mm` | Screen capture interface, DXGI and ScreenCaptureKit |
+| `src/host/input.h`, `input_win.cpp`, `input_mac.mm` | Input injection interface, SendInput and CGEvent |
+| `src/host/permission_mac.h` | Names the app that needs the macOS permissions |
 | `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
 
-Keys travel as USB HID usage codes, so a macOS host only needs its own HID→keycode
-table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm`
-(CGEvent).
+Keys travel as USB HID usage codes; each host maps them to its own key codes.
 
 ## Known limitations
 
 - Primary monitor only; no remote cursor shape (your local cursor is shown).
 - JPEG at full resolution is bandwidth-heavy (several MB/s at 30 fps).
 - No NAT traversal: host must be reachable directly by IP.
-- UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
+- Windows: UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
 - System shortcuts (Alt+Tab, Win key) are handled by the viewer's OS.
 
 ## Roadmap
@@ -84,6 +97,6 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 1. ~~LAN prototype: capture, JPEG, TCP, input~~
 2. ~~Encryption and password authentication (SPAKE2 + XChaCha20-Poly1305)~~
 3. H.264 via Media Foundation / VideoToolbox; dirty-rect updates
-4. macOS host (ScreenCaptureKit, CGEvent, permissions)
+4. ~~macOS host (ScreenCaptureKit, CGEvent, permissions)~~
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. Clipboard, file transfer, multi-monitor, Windows service

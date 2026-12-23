@@ -1,10 +1,14 @@
 // rdesk-host: shares this machine's primary screen and accepts remote input.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -67,6 +71,8 @@ int gFailures = 0;
 void inputLoop(SecureChannel& s, std::atomic<bool>& running, bool viewOnly) {
   Msg type;
   std::vector<uint8_t> p;
+  std::set<uint16_t> keysDown;
+  std::set<uint8_t> buttonsDown;
   while (running && s.recvMessage(type, p)) {
     if (viewOnly) continue;
     Reader r(p);
@@ -78,7 +84,10 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& running, bool viewOnly) {
       }
       case Msg::MouseButton: {
         uint8_t b, down;
-        if (r.get(b) && r.get(down)) input::mouseButton(b, down != 0);
+        if (r.get(b) && r.get(down)) {
+          input::mouseButton(b, down != 0);
+          if (down) buttonsDown.insert(b); else buttonsDown.erase(b);
+        }
         break;
       }
       case Msg::MouseWheel: {
@@ -89,12 +98,19 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& running, bool viewOnly) {
       case Msg::Key: {
         uint16_t usage;
         uint8_t down;
-        if (r.get(usage) && r.get(down)) input::key(usage, down != 0);
+        if (r.get(usage) && r.get(down)) {
+          input::key(usage, down != 0);
+          if (down) keysDown.insert(usage); else keysDown.erase(usage);
+        }
         break;
       }
       default: break;  // ignore unknown messages
     }
   }
+  // A viewer that quits with Cmd+Q or Alt+F4 never sends the key-up. Release
+  // whatever it still holds, or this machine is left with a stuck key.
+  for (uint16_t usage : keysDown) input::key(usage, false);
+  for (uint8_t b : buttonsDown) input::mouseButton(b, false);
   running = false;
 }
 
@@ -154,14 +170,15 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
   JpegEncoder enc(opt.quality);
   const auto interval = std::chrono::microseconds(1000000 / opt.fps);
   const int timeoutMs = static_cast<int>(1000 / opt.fps);
-  auto lastSent = Clock::now() - interval;
+  auto nextSend = Clock::now();
   bool dirty = true;  // fv holds a frame not yet sent
   std::vector<uint8_t> msg;
   uint64_t frames = 0, bytes = 0;
   auto statsStart = Clock::now();
 
   while (running) {
-    if (dirty && Clock::now() - lastSent >= interval) {
+    const auto now = Clock::now();
+    if (dirty && now >= nextSend) {
       if (!enc.encode(fv.bgra, fv.width, fv.height, fv.pitch)) break;
       msg.clear();
       Writer hdr;
@@ -169,7 +186,9 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
       msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
       msg.insert(msg.end(), enc.data(), enc.data() + enc.size());
       if (!s.sendMessage(Msg::Frame, msg)) break;
-      lastSent = Clock::now();
+      // Count from when this frame was due, not from when it was sent: encoding a
+      // large screen takes a good part of the interval.
+      nextSend = std::max(nextSend + interval, now);
       dirty = false;
       ++frames;
       bytes += msg.size();
@@ -184,6 +203,10 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
         cap = openCapture(running);
         if (!cap) break;
         dirty = false;  // wait for the first frame from the new capture
+        break;
+      case ScreenCapture::Result::Stopped:
+        std::printf("screen sharing was stopped on this machine\n");
+        running = false;
         break;
     }
 
@@ -207,6 +230,14 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
 int main(int argc, char** argv) {
   Options opt;
   if (!parseArgs(argc, argv, opt)) return 1;
+
+  // Report everything that is missing in one go.
+  std::string err;
+  const bool canCapture = ScreenCapture::checkAccess(err);
+  if (!canCapture) std::fprintf(stderr, "%s\n", err.c_str());
+  if (!opt.viewOnly && !input::checkAccess(err)) std::fprintf(stderr, "%s\n", err.c_str());
+  if (!canCapture) return 1;
+
   if (!cryptoInit()) { std::fprintf(stderr, "libsodium init failed\n"); return 1; }
   if (opt.password.empty()) opt.password = randomPassword();
 
@@ -219,12 +250,13 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+#ifdef _WIN32
   // Work in physical pixels so capture size and mouse mapping agree.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
   setvbuf(stdout, nullptr, _IONBF, 0);
 
   if (!netInit()) { std::fprintf(stderr, "network init failed\n"); return 1; }
-  std::string err;
   Socket listener = Socket::listenOn(opt.port, err);
   if (!listener.valid()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
 

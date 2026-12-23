@@ -39,7 +39,26 @@ if(WIN32)
   )
   target_link_libraries(rdesk-host PRIVATE rdesk_common d3d11 dxgi)
 elseif(APPLE)
-  message(STATUS "macOS host (ScreenCaptureKit + CGEvent) not implemented yet")
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  add_executable(rdesk-host
+    src/host/main.cpp
+    src/host/capture_mac.mm
+    src/host/input_mac.mm
+  )
+  target_compile_options(rdesk-host PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk-host PRIVATE rdesk_common
+    "-framework ScreenCaptureKit"
+    "-framework CoreGraphics"
+    "-framework CoreMedia"
+    "-framework CoreVideo"
+    "-framework Foundation"
+    "-framework ApplicationServices"
+    "-framework AppKit"
+    "-framework Carbon"
+    "-framework IOKit"
+  )
 endif()
 
 # ---- viewer: the machine doing the controlling -------------------------------

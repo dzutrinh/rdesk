@@ -128,4 +128,6 @@ class DxgiCapture final : public ScreenCapture {
 
 std::unique_ptr<ScreenCapture> ScreenCapture::create() { return std::make_unique<DxgiCapture>(); }
 
+bool ScreenCapture::checkAccess(std::string&) { return true; }  // no permission needed
+
 }  // namespace rd
