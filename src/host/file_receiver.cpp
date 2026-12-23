@@ -148,7 +148,7 @@ void FileReceiver::begin(Reader& r) {
   fs::create_directories(dir_, ec);
   fs::space_info space = fs::space(dir_, ec);
   if (ec) return result(id, FileStatus::Refused, "cannot use folder " + pathToUtf8(dir_));
-  if (space.available < size + kSpaceMargin)
+  if (space.available < kSpaceMargin || size > space.available - kSpaceMargin)
     return result(id, FileStatus::Refused, "not enough disk space on the host");
 
   // A name not used by an existing file, a .part file, or another transfer.
