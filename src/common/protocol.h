@@ -13,7 +13,7 @@ namespace rd {
 
 constexpr uint16_t kDefaultPort     = 47800;
 constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
-constexpr uint32_t kProtocolVersion = 2;  // 2: SPAKE2 + encryption
+constexpr uint32_t kProtocolVersion = 3;  // 2: SPAKE2 + encryption, 3: H.264
 constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
 
 enum class Msg : uint32_t {
@@ -25,14 +25,22 @@ enum class Msg : uint32_t {
   Confirm     = 6,   // host->viewer: confirmation, stream header
 
   // Encrypted
-  Welcome     = 2,   // host->viewer: u32 width, u32 height
+  Welcome     = 2,   // host->viewer: u32 width, u32 height, u32 Codec
 
   Frame       = 10,  // host->viewer: u32 width, u32 height, JPEG bytes
+  Video       = 11,  // host->viewer: u32 width, u32 height, u8 flags (1 = IDR),
+                     //               H.264 Annex-B bytes (SPS/PPS precede each IDR)
 
   MouseMove   = 20,  // viewer->host: u16 x, u16 y (normalized 0..65535)
   MouseButton = 21,  // viewer->host: u8 button (1=L 2=M 3=R 4=X1 5=X2), u8 down
   MouseWheel  = 22,  // viewer->host: i16 dx, i16 dy (120 = one notch)
   Key         = 23,  // viewer->host: u16 USB HID usage, u8 down
+  KeyframeRequest = 24,  // viewer->host: empty; viewer lost sync, send an IDR
+};
+
+enum class Codec : uint32_t {
+  Jpeg = 0,  // Msg::Frame
+  H264 = 1,  // Msg::Video
 };
 
 // Minimal little-endian serializer. (Both target platforms are little-endian.)

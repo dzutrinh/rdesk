@@ -12,6 +12,7 @@
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/secure.h"
+#include "common/video.h"
 #include "host/capture.h"
 #include "host/input.h"
 
@@ -24,14 +25,21 @@ struct Options {
   uint16_t port = kDefaultPort;
   std::string password;
   int fps = 30;
-  int quality = 70;
+  int quality = 70;       // JPEG only
+  Codec codec = Codec::H264;
+  int bitrateKbps = 0;    // H.264; 0 = automatic
+  std::string encoder;    // H.264; empty = best available
   bool viewOnly = false;  // ignore remote input
 };
 
 void usage() {
   std::printf(
-      "usage: rdesk-host [--port N] [--password P] [--fps N] [--quality 1-100] [--view-only]\n"
-      "  If --password is omitted, a random 8-character one is generated and printed.\n");
+      "usage: rdesk-host [--port N] [--password P] [--fps N] [--view-only]\n"
+      "                  [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 1-100]\n"
+      "  If --password is omitted, a random 8-character one is generated and printed.\n"
+      "  --encoder forces an FFmpeg H.264 encoder (h264_nvenc, h264_qsv, h264_amf,\n"
+      "  h264_mf, libx264); by default the first one that works is used.\n"
+      "  --quality applies to --codec jpeg only.\n");
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
@@ -44,6 +52,10 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--fps" && (v = next())) o.fps = std::atoi(v);
     else if (a == "--quality" && (v = next())) o.quality = std::atoi(v);
     else if (a == "--view-only") o.viewOnly = true;
+    else if (a == "--bitrate" && (v = next())) o.bitrateKbps = std::atoi(v);
+    else if (a == "--encoder" && (v = next())) o.encoder = v;
+    else if (a == "--codec" && (v = next()) && (std::string(v) == "h264" || std::string(v) == "jpeg"))
+      o.codec = std::string(v) == "h264" ? Codec::H264 : Codec::Jpeg;
     else { usage(); return false; }
   }
   if (o.fps < 1) o.fps = 1;
@@ -64,10 +76,12 @@ std::string randomPassword() {
 // connection is accepted (2 s, 4 s, ... capped at 60 s).
 int gFailures = 0;
 
-void inputLoop(SecureChannel& s, std::atomic<bool>& running, bool viewOnly) {
+void inputLoop(SecureChannel& s, std::atomic<bool>& running, std::atomic<bool>& wantKey,
+               bool viewOnly) {
   Msg type;
   std::vector<uint8_t> p;
   while (running && s.recvMessage(type, p)) {
+    if (type == Msg::KeyframeRequest) { wantKey = true; continue; }
     if (viewOnly) continue;
     Reader r(p);
     switch (type) {
@@ -135,6 +149,7 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
   }
 
   std::atomic<bool> running{true};
+  std::atomic<bool> wantKey{false};
   auto cap = openCapture(running);
   if (!cap) return;
 
@@ -144,32 +159,80 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
   while ((res = cap->grab(100, fv)) == ScreenCapture::Result::NoChange) {}
   if (res != ScreenCapture::Result::NewFrame) return;
 
+  Codec codec = opt.codec;
+  H264Encoder h264;
+  JpegEncoder jpeg(opt.quality);
+  auto openH264 = [&](int w, int h) {
+    std::string err;
+    EncoderConfig cfg{w, h, opt.fps, opt.bitrateKbps, opt.encoder};
+    if (h264.open(cfg, err)) return true;
+    std::printf("H.264: %s\n", err.c_str());
+    return false;
+  };
+  if (codec == Codec::H264 && !openH264(fv.width, fv.height)) {
+    std::printf("falling back to JPEG\n");
+    codec = Codec::Jpeg;
+  }
+
   Writer w;
-  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height);
+  w.put<uint32_t>(fv.width).put<uint32_t>(fv.height).put(static_cast<uint32_t>(codec));
   if (!s.sendMessage(Msg::Welcome, w.data())) return;
-  std::printf("viewer connected, sharing %dx%d at up to %d fps\n", fv.width, fv.height, opt.fps);
+  std::printf("viewer connected, sharing %dx%d at up to %d fps, ", fv.width, fv.height, opt.fps);
+  if (codec == Codec::H264)
+    std::printf("H.264 via %s at %d kbps\n", h264.name().c_str(), h264.bitrateKbps());
+  else
+    std::printf("JPEG quality %d\n", opt.quality);
 
-  std::thread inputThread(inputLoop, std::ref(s), std::ref(running), opt.viewOnly);
+  std::thread inputThread(inputLoop, std::ref(s), std::ref(running), std::ref(wantKey), opt.viewOnly);
 
-  JpegEncoder enc(opt.quality);
+  // After the screen stops changing, H.264 re-encodes the last image a few
+  // times so a blurry frame from a big change sharpens up.
+  constexpr int kRefreshFrames = 4;
   const auto interval = std::chrono::microseconds(1000000 / opt.fps);
   const int timeoutMs = static_cast<int>(1000 / opt.fps);
   auto lastSent = Clock::now() - interval;
-  bool dirty = true;  // fv holds a frame not yet sent
-  std::vector<uint8_t> msg;
+  bool haveFrame = true;  // fv points at a valid image
+  bool dirty = true;      // fv holds a change not yet sent
+  bool forceKey = true;
+  int refreshLeft = 0;
+  std::vector<uint8_t> packet, msg;
   uint64_t frames = 0, bytes = 0;
   auto statsStart = Clock::now();
 
   while (running) {
-    if (dirty && Clock::now() - lastSent >= interval) {
-      if (!enc.encode(fv.bgra, fv.width, fv.height, fv.pitch)) break;
+    auto now = Clock::now();
+    bool keyRequested = codec == Codec::H264 && wantKey.load();
+    bool refresh = refreshLeft > 0 && now - lastSent >= interval * 3;
+    if (haveFrame && (dirty || keyRequested || refresh) && now - lastSent >= interval) {
       msg.clear();
       Writer hdr;
-      hdr.put<uint32_t>(fv.width).put<uint32_t>(fv.height);
-      msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
-      msg.insert(msg.end(), enc.data(), enc.data() + enc.size());
-      if (!s.sendMessage(Msg::Frame, msg)) break;
-      lastSent = Clock::now();
+      if (codec == Codec::H264) {
+        if ((fv.width & ~1) != h264.width() || (fv.height & ~1) != h264.height()) {
+          if (!openH264(fv.width, fv.height)) break;  // resolution changed
+          forceKey = true;
+        }
+        if (wantKey.exchange(false)) forceKey = true;
+        bool isKey = false;
+        if (!h264.encode(fv.bgra, fv.pitch, forceKey, packet, isKey)) {
+          std::printf("H.264 encode failed\n");
+          break;
+        }
+        forceKey = false;
+        if (!packet.empty()) {
+          hdr.put<uint32_t>(h264.width()).put<uint32_t>(h264.height()).put<uint8_t>(isKey ? 1 : 0);
+          msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
+          msg.insert(msg.end(), packet.begin(), packet.end());
+          if (!s.sendMessage(Msg::Video, msg)) break;
+        }
+        refreshLeft = dirty ? kRefreshFrames : refreshLeft - 1;
+      } else {
+        if (!jpeg.encode(fv.bgra, fv.width, fv.height, fv.pitch)) break;
+        hdr.put<uint32_t>(fv.width).put<uint32_t>(fv.height);
+        msg.insert(msg.end(), hdr.data().begin(), hdr.data().end());
+        msg.insert(msg.end(), jpeg.data(), jpeg.data() + jpeg.size());
+        if (!s.sendMessage(Msg::Frame, msg)) break;
+      }
+      lastSent = now;
       dirty = false;
       ++frames;
       bytes += msg.size();
@@ -177,20 +240,23 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
 
     FrameView next;
     switch (cap->grab(timeoutMs, next)) {
-      case ScreenCapture::Result::NewFrame: fv = next; dirty = true; break;
+      case ScreenCapture::Result::NewFrame:
+        fv = next;
+        haveFrame = dirty = true;
+        break;
       case ScreenCapture::Result::NoChange: break;
       case ScreenCapture::Result::Lost:
       case ScreenCapture::Result::Error:
+        haveFrame = dirty = false;  // fv pointed into the old capture
+        refreshLeft = 0;
         cap = openCapture(running);
-        if (!cap) break;
-        dirty = false;  // wait for the first frame from the new capture
         break;
     }
 
     auto elapsed = Clock::now() - statsStart;
     if (elapsed >= std::chrono::seconds(5)) {
       double secs = std::chrono::duration<double>(elapsed).count();
-      std::printf("  %.1f fps, %.2f MB/s\n", frames / secs, bytes / secs / 1e6);
+      std::printf("  %.1f fps, %.2f Mbit/s\n", frames / secs, bytes * 8 / secs / 1e6);
       frames = bytes = 0;
       statsStart = Clock::now();
     }

@@ -3,7 +3,8 @@
 A cross-platform remote-desktop tool (Windows first, macOS next).
 
 **Current state:** LAN-only, encrypted. The host captures the primary screen with DXGI
-Desktop Duplication, encodes JPEG frames (libjpeg-turbo), and streams them over TCP.
+Desktop Duplication, encodes it as H.264 (FFmpeg, hardware encoder when available),
+and streams it over TCP.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
@@ -28,21 +29,29 @@ Generated passwords are 8 characters (about 40 bits). Code: `src/common/secure.*
 ```sh
 pacman -S --needed mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja \
                    mingw-w64-x86_64-sdl3 mingw-w64-x86_64-libjpeg-turbo \
-                   mingw-w64-x86_64-libsodium
+                   mingw-w64-x86_64-libsodium mingw-w64-x86_64-ffmpeg
 cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg and
-libsodium DLLs). On macOS: `brew install cmake ninja sdl3 jpeg-turbo libsodium pkg-config`.
+The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg,
+libsodium and FFmpeg DLLs). On macOS:
+`brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg`.
 
 ## Run
 
 On the machine to be controlled:
 
 ```
-rdesk-host [--password P] [--port 47800] [--fps 30] [--quality 70] [--view-only]
+rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only]
+           [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 70]
 ```
+
+The host uses the first H.264 encoder that works: `h264_nvenc` (NVIDIA), `h264_qsv`
+(Intel), `h264_amf` (AMD), `h264_mf` (Media Foundation), then `libx264` (CPU). On macOS:
+`h264_videotoolbox`, then `libx264`. `--encoder` forces one; `--bitrate` defaults to
+about 9 Mbit/s for 2560×1600 at 30 fps. If no H.264 encoder works, it falls back to JPEG
+(`--quality` applies to JPEG only).
 
 If `--password` is omitted a random 8-character one is printed. Windows Firewall asks
 once whether to allow `rdesk-host` on the network; allow **private** networks only.
@@ -50,10 +59,21 @@ once whether to allow `rdesk-host` on the network; allow **private** networks on
 On the controlling machine:
 
 ```
-rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--save first.jpg]
+rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--stats]
+             [--seconds N] [--save last.jpg]
 ```
 
-`--save` writes the first received frame to a file and exits (handy for testing).
+`--stats` prints fps, bitrate and decode time every 5 s. `--seconds N` quits after N
+seconds and `--save` writes the last picture shown as a JPEG on exit (handy for tests).
+
+### Measured on one laptop (RTX 5070 + Intel iGPU, 2560×1600, constantly changing screen)
+
+| Codec | Bandwidth | Viewer decode |
+|---|---|---|
+| H.264 `h264_nvenc` | ~5 Mbit/s | 3–6 ms |
+| H.264 `h264_qsv` | ~5 Mbit/s | ~7 ms |
+| H.264 `libx264` | ~2 Mbit/s | ~1.5 ms |
+| JPEG q70 | ~42 Mbit/s | ~7 ms |
 
 ## Layout
 
@@ -63,6 +83,7 @@ rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--save first.j
 | `src/common/net.*` | Portable TCP sockets (Winsock / BSD) |
 | `src/common/jpeg.*` | JPEG codec (temporary) |
 | `src/common/secure.*` | SPAKE2 handshake + encrypted channel |
+| `src/common/video.*` | H.264 encoder (auto-picks hardware) + decoder, via FFmpeg |
 | `src/host/capture.h`, `capture_win.cpp` | Screen capture interface + DXGI impl |
 | `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
 | `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
@@ -74,7 +95,7 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 ## Known limitations
 
 - Primary monitor only; no remote cursor shape (your local cursor is shown).
-- JPEG at full resolution is bandwidth-heavy (several MB/s at 30 fps).
+- H.264 decoding is in software (fine up to ~4K); no hardware decode yet.
 - No NAT traversal: host must be reachable directly by IP.
 - UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
 - System shortcuts (Alt+Tab, Win key) are handled by the viewer's OS.
@@ -83,7 +104,7 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 
 1. ~~LAN prototype: capture, JPEG, TCP, input~~
 2. ~~Encryption and password authentication (SPAKE2 + XChaCha20-Poly1305)~~
-3. H.264 via Media Foundation / VideoToolbox; dirty-rect updates
+3. ~~H.264 via FFmpeg (NVENC / QSV / AMF / Media Foundation / VideoToolbox / x264)~~
 4. macOS host (ScreenCaptureKit, CGEvent, permissions)
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. Clipboard, file transfer, multi-monitor, Windows service

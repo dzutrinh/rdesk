@@ -12,6 +12,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
 find_package(SDL3 REQUIRED CONFIG)
 
 # ---- shared code (portable: Windows + macOS) ---------------------------------
@@ -19,9 +20,10 @@ add_library(rdesk_common STATIC
   src/common/net.cpp
   src/common/jpeg.cpp
   src/common/secure.cpp
+  src/common/video.cpp
 )
 target_include_directories(rdesk_common PUBLIC src)
-target_link_libraries(rdesk_common PUBLIC PkgConfig::TURBOJPEG PkgConfig::SODIUM)
+target_link_libraries(rdesk_common PUBLIC PkgConfig::TURBOJPEG PkgConfig::SODIUM PkgConfig::FFMPEG)
 if(WIN32)
   target_link_libraries(rdesk_common PUBLIC ws2_32)
   target_compile_definitions(rdesk_common PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)

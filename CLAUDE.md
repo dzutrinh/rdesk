@@ -6,10 +6,14 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 ## Status (2026-12-23)
 
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
-  host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305.
-  Tested on one PC: password accept/reject, frame capture/stream, wire traffic is ciphertext.
+  host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
+  video as H.264 through FFmpeg (JPEG fallback).
+  Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
+  nvenc/qsv/mf/libx264 streams and decodes correctly.
 - **Not yet tested:** remote mouse/keyboard control between two machines.
+- **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
+  The host's H.264 path is shared code: on macOS `video.cpp` picks `h264_videotoolbox`.
 
 ## Layout
 
@@ -19,6 +23,7 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/common/net.*` | yes | TCP sockets, Winsock or BSD via `#ifdef _WIN32` |
 | `src/common/jpeg.*` | yes | libjpeg-turbo (tj3 API), BGRA in/out. Temporary codec |
 | `src/common/secure.*` | yes | SPAKE2 handshake + `SecureChannel` (libsodium) |
+| `src/common/video.*` | yes | `H264Encoder` (BGRA in, Annex-B out) / `H264Decoder` (YUV 4:2:0 out), FFmpeg |
 | `src/host/capture.h` | yes | `ScreenCapture` interface: `create()`, `init()`, `grab()` |
 | `src/host/capture_win.cpp` | Windows | DXGI Desktop Duplication |
 | `src/host/input.h` | yes | `rd::input::mouseMove/mouseButton/mouseWheel/key` |
@@ -35,7 +40,7 @@ cmake -S . -B build -G Ninja && cmake --build build
 
 macOS (Apple Clang, not GCC — ScreenCaptureKit needs Clang's blocks/ARC):
 ```sh
-brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 `CMakeLists.txt` currently only prints a message for `APPLE`; the host target must be added
@@ -43,7 +48,7 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 
 ## Contracts the macOS host must keep (the Windows side depends on them)
 
-- **Protocol version 2** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 3** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -60,7 +65,8 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
   `buildKeyTable()` in `input_win.cpp`. Modifiers 0xE0–0xE7: Ctrl/Shift/Alt(Option)/GUI(Cmd).
   Set modifier flags on key events, or shortcuts like Cmd+C won't register.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
-  arrived; `out` must stay valid until the next `grab()`. ScreenCaptureKit is push-based:
+  arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
+  re-encodes the last image a few times while the screen is idle, to sharpen it). ScreenCaptureKit is push-based:
   keep the latest frame under a mutex + condition variable and copy it out in `grab()`.
 
 ## macOS host: suggested steps
@@ -85,5 +91,9 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 - Platform code lives behind the interfaces in `capture.h` / `input.h`; keep `#ifdef`s out of
   shared code where a separate file will do.
 - Testing on one machine: always pass `--view-only`, or injected input feeds back into itself.
-- `--save file.jpg` on the viewer saves the first frame and exits: use it for automated checks.
+- Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
+  fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
+  switch codecs for comparison.
+- Colors: the encoder converts BGRA → YUV as BT.709 limited range and the viewer's SDL
+  texture is created with `SDL_COLORSPACE_BT709_LIMITED`. Keep both sides in sync.
 - Don't weaken the handshake (e.g. sending the password, skipping confirmation MACs).
