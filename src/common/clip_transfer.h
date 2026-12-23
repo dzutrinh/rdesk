@@ -4,7 +4,8 @@
 // names, sizes, folders, but no data. The other side puts virtual files on its
 // clipboard (see clipfiles.h); when something pastes them, each file is pulled
 // from the owner then, chunk by chunk, with the same 1 MiB window as dropped
-// files. Copying never transfers anything by itself.
+// files. macOS has no virtual files: there they are pulled before that, small
+// ones by themselves, large ones when the user says so.
 //
 // Security: an owner serves only the entries of the list it announced last,
 // by index; a puller sanitizes every path component it gets from the peer.
@@ -31,6 +32,14 @@ struct ClipEntry {
   uint64_t size = 0;
   bool folder = false;
 };
+
+// What a list adds up to. The sizes come from the peer, so the sum stops at the maximum.
+struct ClipTotal {
+  size_t files = 0;
+  uint64_t bytes = 0;
+  std::string text() const;  // "3 file(s), 12.3 MB"
+};
+ClipTotal clipTotal(const std::vector<ClipEntry>& entries);
 
 class ClipTransfer;
 
@@ -116,6 +125,12 @@ class ClipTransfer {
 
   friend class PullReader;
 };
+
+// Downloads one file of a list the peer announced. If that fails, `err` says why and nothing is
+// left at `target`. `onData` gets the size of each piece and can return false to stop.
+bool pullFile(const ClipTransfer::Opener& open, uint32_t listId, uint32_t index,
+              const std::filesystem::path& target, std::string& err,
+              const std::function<bool(size_t)>& onData = {});
 
 // Validates a peer path: every component sanitized, no empty / "." / ".."
 // parts. Returns false if unusable.

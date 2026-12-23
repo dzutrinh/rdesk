@@ -35,6 +35,8 @@ struct ViewerConfig {
   bool viewOnly = false;   // don't send mouse/keyboard
   bool clipboard = true;   // sync clipboard text
   bool swapKeys = true;    // Cmd <-> Ctrl, when only one of the two computers is a Mac
+  uint64_t pasteLimit = kPasteLimit;  // files copied on the host: see ClipFiles::Callbacks
+  bool canAsk = false;                // the app shows copiedFiles() and its buttons
   bool logStats = false;   // log fps/bitrate/decode time every 5 s
   std::string pullDir;     // if set, save files copied on the host here (scripts, tests)
 };
@@ -76,6 +78,10 @@ class ViewerSession {
   void sendFile(const std::string& utf8Path);
 
   // ---- UI thread ----
+  // Files copied on the host, where they must be downloaded before they can be pasted.
+  ClipFiles::Download copiedFiles() const { return clipFiles_ ? clipFiles_->download() : ClipFiles::Download{}; }
+  void downloadCopied() { if (clipFiles_) clipFiles_->startDownload(); }
+  void dismissCopied() { if (clipFiles_) clipFiles_->cancelDownload(); }
   // Returns true if the event was consumed. Pointer events are forwarded only
   // when `pointerAllowed` and over the picture; keys only when `keyboardAllowed`.
   bool handleEvent(const SDL_Event& ev, bool pointerAllowed, bool keyboardAllowed);
@@ -96,6 +102,7 @@ class ViewerSession {
   void onRemoteFiles(uint32_t listId, const std::vector<ClipEntry>& entries);
   void pullAll(uint32_t listId, std::vector<ClipEntry> entries);
   void post(Sint32 code);
+  void report(const std::string& line);  // log and status line; any thread
   void send(Msg m, const Writer& w);
   bool toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const;
   uint16_t remoteKey(int scancode) const;

@@ -30,10 +30,12 @@ void usage() {
   std::printf(
       "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
       "                    [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...\n"
-      "                    [--pull-dir DIR]\n"
+      "                    [--paste-limit MB] [--pull-dir DIR]\n"
       "  Drop files on the window to send them to the host. --send FILE does the\n"
       "  same from the command line (repeatable).\n"
       "  --no-swap-keys between a Mac and a PC, Cmd and Ctrl trade places; this keeps them\n"
+      "  --paste-limit MB  on macOS: files copied on the host are downloaded at once, to be\n"
+      "                 pasted here, if they aren't larger than this together (default: 200)\n"
       "  --seconds N    quit after N seconds; with --save, handy for tests\n"
       "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n"
       "  --pull-dir DIR save files copied on the host into DIR right away\n"
@@ -50,6 +52,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--view-only") o.cfg.viewOnly = true;
     else if (a == "--no-clipboard") o.cfg.clipboard = false;
     else if (a == "--no-swap-keys") o.cfg.swapKeys = false;
+    else if (a == "--paste-limit" && (v = next())) o.cfg.pasteLimit = std::strtoull(v, nullptr, 10) * 1'000'000;
     else if (a == "--stats") o.cfg.logStats = true;
     else if (a == "--seconds" && (v = next())) o.seconds = std::atoi(v);
     else if (a == "--save" && (v = next())) o.savePath = v;

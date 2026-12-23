@@ -3,6 +3,11 @@ project(rdesk VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -44,6 +49,10 @@ add_library(rdesk_common STATIC
 )
 if(WIN32)
   target_sources(rdesk_common PRIVATE src/common/clipfiles_win.cpp)
+elseif(APPLE)
+  target_sources(rdesk_common PRIVATE src/common/clipfiles_mac.mm src/common/paths_mac.mm)
+  target_compile_options(rdesk_common PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk_common PUBLIC "-framework AppKit")
 else()
   target_sources(rdesk_common PRIVATE src/common/clipfiles_none.cpp)
 endif()
@@ -69,9 +78,6 @@ if(WIN32)
   add_executable(rdesk-host src/host/main.cpp)
   target_link_libraries(rdesk-host PRIVATE rdesk_host)
 elseif(APPLE)
-  enable_language(OBJCXX)
-  set(CMAKE_OBJCXX_STANDARD 20)
-  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
   add_library(rdesk_host STATIC
     src/host/host_server.cpp
     src/host/capture_mac.mm

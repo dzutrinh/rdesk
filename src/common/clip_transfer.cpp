@@ -53,6 +53,44 @@ bool sanitizeClipPath(const std::string& in, std::string& out) {
   return !out.empty();
 }
 
+ClipTotal clipTotal(const std::vector<ClipEntry>& entries) {
+  ClipTotal t;
+  for (const ClipEntry& e : entries) {
+    if (e.folder) continue;
+    ++t.files;
+    t.bytes = e.size > UINT64_MAX - t.bytes ? UINT64_MAX : t.bytes + e.size;
+  }
+  return t;
+}
+
+std::string ClipTotal::text() const {
+  char s[64];
+  std::snprintf(s, sizeof s, "%zu file(s), %.1f MB", files, bytes / 1e6);
+  return s;
+}
+
+bool pullFile(const ClipTransfer::Opener& open, uint32_t listId, uint32_t index, const fs::path& target,
+              std::string& err, const std::function<bool(size_t)>& onData) {
+  std::shared_ptr<PullReader> reader = open ? open(listId, index) : nullptr;
+  if (!reader) { err = "no longer available"; return false; }
+  std::ofstream out(target, std::ios::binary);
+  if (!out) { err = "cannot create the file"; return false; }
+  std::vector<char> buf(kFileChunk);
+  bool go = true;
+  long long n;
+  while ((n = reader->read(buf.data(), buf.size())) > 0) {
+    out.write(buf.data(), static_cast<std::streamsize>(n));
+    go = !onData || onData(static_cast<size_t>(n));
+    if (!out || !go) break;
+  }
+  out.close();
+  if (n == 0 && out) return true;
+  err = n < 0 ? reader->error() : !out ? "write error (disk full?)" : "cancelled";
+  std::error_code ec;
+  fs::remove(target, ec);
+  return false;
+}
+
 // ---- PullReader ----------------------------------------------------------------
 
 PullReader::PullReader(std::shared_ptr<State> st, std::shared_ptr<Link> link)
@@ -191,29 +229,33 @@ void ClipTransfer::announce(const std::vector<fs::path>& paths) {
   if (!allowed_) return;
   std::vector<ClipEntry> entries;
   std::vector<fs::path> sources;
-  uint64_t total = 0;
-  size_t files = 0;
-  auto add = [&](const std::string& rel, const fs::path& src, bool folder, uint64_t size) {
+  auto add = [&](const std::string& rel, const fs::path& src, bool folder) {
+    std::error_code ec;
+    const uint64_t size = folder ? 0 : fs::file_size(src, ec);
+    if (ec) return;  // gone meanwhile
     entries.push_back(ClipEntry{rel, size, folder});
     sources.push_back(folder ? fs::path() : src);
-    if (!folder) { total += size; ++files; }
   };
   for (const fs::path& p : paths) {
     std::error_code ec;
     const std::string name = pathToUtf8(p.filename());
     if (name.empty()) continue;  // a drive root
     if (fs::is_directory(p, ec)) {
-      add(name, p, true, 0);
+      add(name, p, true);
       for (fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end;
            !ec && it != end && entries.size() <= kMaxClipEntries; it.increment(ec)) {
         std::string rel = pathToUtf8(it->path().lexically_relative(p));
         std::replace(rel.begin(), rel.end(), '\\', '/');
         std::error_code e2;
-        if (it->is_directory(e2)) add(name + "/" + rel, it->path(), true, 0);
-        else if (it->is_regular_file(e2)) add(name + "/" + rel, it->path(), false, it->file_size(e2));
+        if (it->is_directory(e2)) add(name + "/" + rel, it->path(), true);
+        else if (it->is_regular_file(e2)) add(name + "/" + rel, it->path(), false);
+      }
+      if (ec) {  // e.g. macOS doesn't let this program into the folder: better nothing than a part
+        log_("copied files not offered to the " + peer_ + ": can't read all of " + name + " (" + ec.message() + ")");
+        return;
       }
     } else if (fs::is_regular_file(p, ec)) {
-      add(name, p, false, fs::file_size(p, ec));
+      add(name, p, false);
     }
     if (entries.size() > kMaxClipEntries) break;
   }
@@ -239,10 +281,7 @@ void ClipTransfer::announce(const std::vector<fs::path>& paths) {
     w.bytes(e.path.data(), e.path.size());
   }
   if (!ch_.sendMessage(Msg::ClipFiles, w.data())) return;
-  char line[160];
-  std::snprintf(line, sizeof line, "copied %zu file(s), %.1f MB: available to paste on the %s", files,
-                total / 1e6, peer_.c_str());
-  log_(line);
+  log_("copied " + clipTotal(entries).text() + ": available to paste on the " + peer_);
 }
 
 bool ClipTransfer::handle(Msg type, const std::vector<uint8_t>& payload) {

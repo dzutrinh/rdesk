@@ -1,29 +1,23 @@
 // Clipboard sync on macOS. NSPasteboard doesn't announce changes, so a timer watches its
 // change counter.
-//
-// NSPasteboard crashes when two threads use it at once. In the GUI, SDL uses it on the
-// main thread, so there everything here that touches it runs on the main queue. rdesk-host
-// has no event loop to serve that queue, but no other user of the pasteboard either: it
-// uses a queue of its own.
 #import <AppKit/AppKit.h>
 
 #include <atomic>
 #include <memory>
 #include <utility>
 
+#include "common/clipfiles.h"
+#include "common/pasteboard_mac.h"
 #include "common/protocol.h"
 #include "host/clipboard.h"
 
 namespace rd {
 namespace {
 
-// A change is read one poll after it was noticed: by then the copying app has finished.
-constexpr uint64_t kPollNs = 150 * NSEC_PER_MSEC;
-
 // Shared with the queued blocks, which may outlive the MacClipboard.
 struct Sync {
   dispatch_queue_t own = dispatch_queue_create("rdesk.clipboard", DISPATCH_QUEUE_SERIAL);
-  dispatch_queue_t board = NSApp ? dispatch_get_main_queue() : own;
+  dispatch_queue_t board = pasteboardQueue();
   Clipboard::OnChange onChange;  // called on `own`
   std::atomic<bool> stopped{false};
 
@@ -35,8 +29,7 @@ struct Sync {
 // Current clipboard text with "\n" line endings; empty if none.
 std::string readText() {
   NSPasteboard* board = NSPasteboard.generalPasteboard;
-  // Files copied in Finder also offer their names as text. Nobody copied those.
-  if ([board.types containsObject:NSPasteboardTypeFileURL]) return {};
+  if (ClipFiles::textIsFileNames()) return {};  // nobody copied those
   NSData* utf8 = [[board stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding
                                                             allowLossyConversion:YES];
   if (!utf8.length) return {};
@@ -46,7 +39,7 @@ std::string readText() {
 void poll(std::shared_ptr<Sync> s) {
   const NSInteger count = NSPasteboard.generalPasteboard.changeCount;
   if (count == s->seen) return;
-  if (count != s->noticed) { s->noticed = count; return; }
+  if (count != s->noticed) { s->noticed = count; return; }  // next time the copying app has finished
   s->seen = count;
   const std::string text = readText();
   if (text.empty() || text == s->synced) return;  // the viewer already has it
@@ -87,7 +80,8 @@ class MacClipboard final : public Clipboard {
       s->seen = s->noticed = NSPasteboard.generalPasteboard.changeCount;
     });
     timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, s->board);
-    dispatch_source_set_timer(timer_, dispatch_time(DISPATCH_TIME_NOW, kPollNs), kPollNs, kPollNs / 10);
+    dispatch_source_set_timer(timer_, dispatch_time(DISPATCH_TIME_NOW, kPasteboardPollNs),
+                              kPasteboardPollNs, kPasteboardPollNs / 10);
     dispatch_source_set_event_handler(timer_, ^{
       @autoreleasepool {
         if (!s->stopped) poll(s);

@@ -1,8 +1,10 @@
 // Tests for sanitizeFileName: names come from the remote viewer and are untrusted.
+// Also for what else is worked out from a list of copied files.
 #include <cstdio>
 #include <string>
 
 #include "common/clip_transfer.h"
+#include "common/paths.h"
 #include "host/file_receiver.h"
 
 int main() {
@@ -72,6 +74,19 @@ int main() {
       ++failed;
     }
   }
+  // Their sizes are untrusted too: the sum must not wrap around to something small.
+  const rd::ClipTotal total = rd::clipTotal({{"a", UINT64_MAX, false}, {"b", 6, false}, {"c", 0, true}});
+  if (total.files != 2 || total.bytes != UINT64_MAX) {
+    std::printf("FAIL: total is %zu files, %llu bytes\n", total.files, static_cast<unsigned long long>(total.bytes));
+    ++failed;
+  }
+#ifdef __APPLE__
+  // Names leave a Mac with composed accents, and unchanged if they aren't UTF-8.
+  if (rd::pathToUtf8("a\xCC\x81.txt") != "\xC3\xA1.txt" || rd::pathToUtf8("bad\xFF.txt") != "bad\xFF.txt") {
+    std::printf("FAIL: accents in names\n");
+    ++failed;
+  }
+#endif
   std::printf("%s: %d failure(s)\n", failed ? "FAILED" : "OK", failed);
   return failed ? 1 : 0;
 }

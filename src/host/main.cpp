@@ -20,14 +20,16 @@ namespace {
 void usage() {
   std::printf(
       "usage: rdesk-host [--port N] [--password P] [--fps N] [--view-only] [--no-clipboard]\n"
-      "                  [--no-files] [--files-dir DIR]\n"
+      "                  [--no-files] [--files-dir DIR] [--paste-limit MB]\n"
       "                  [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 1-100]\n"
       "  If --password is omitted, a random 8-character one is generated and printed.\n"
       "  --encoder forces an FFmpeg H.264 encoder (h264_nvenc, h264_qsv, h264_amf,\n"
       "  h264_mf, libx264; on macOS h264_videotoolbox, libx264); by default the first\n"
       "  one that works is used.\n"
       "  --quality applies to --codec jpeg only.\n"
-      "  Files dropped on the viewer are saved to --files-dir (default: Downloads/rdesk).\n");
+      "  Files dropped on the viewer are saved to --files-dir (default: Downloads/rdesk).\n"
+      "  --paste-limit, on macOS: files copied on the viewer's computer are downloaded at once,\n"
+      "  to be pasted here, if they aren't larger than this together (default: 200).\n");
 }
 
 bool parseArgs(int argc, char** argv, HostConfig& o) {
@@ -43,6 +45,7 @@ bool parseArgs(int argc, char** argv, HostConfig& o) {
     else if (a == "--no-clipboard") o.clipboard = false;
     else if (a == "--no-files") o.files = false;
     else if (a == "--files-dir" && (v = next())) o.filesDir = v;
+    else if (a == "--paste-limit" && (v = next())) o.pasteLimit = std::strtoull(v, nullptr, 10) * 1'000'000;
     else if (a == "--bitrate" && (v = next())) o.bitrateKbps = std::atoi(v);
     else if (a == "--encoder" && (v = next())) o.encoder = v;
     else if (a == "--codec" && (v = next()) && (std::string(v) == "h264" || std::string(v) == "jpeg"))

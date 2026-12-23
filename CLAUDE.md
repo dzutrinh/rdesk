@@ -38,13 +38,17 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   it to within half a pixel, and its own pointer takes the remote shape. Cmd and Ctrl trade
   places between a Mac and a PC: checked with real key events in all four combinations, but
   with the PC side played by the same program on the Mac.
-- **Not yet on macOS:** files on the clipboard. `clipfiles_none.cpp` is a stub, so a Mac host
-  doesn't set `kFeatureClipFiles` and a Mac viewer ignores lists, except with `--pull-dir`.
+  Files on the clipboard, Mac to Mac on private pasteboards: both directions byte-identical
+  (folders, accents, empty files, 5000 files), the buttons for large ones in viewer and host,
+  something else copied meanwhile, a new list or a lost connection during a download, unreadable
+  files, a full disk, lists that lie about names and sizes, ThreadSanitizer.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
+  A paste in the real Finder: the tests copied the files the way Finder does, but not with it.
 - **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
   Mac host answers a request, and a new decoder can start from that picture.
 - **Not rebuilt on Windows** since the macOS host was merged. Shared files and the `*_win.cpp`
-  files of capture and input changed slightly.
+  files of capture and input changed slightly; for files on the clipboard also `clipfiles.h`,
+  `clip_transfer.*` and one line in `clipfiles_win.cpp`.
 
 ## Layout
 
@@ -64,13 +68,16 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/permission_mac.h` | macOS | Name of the app that needs the permissions, for the messages |
 | `src/host/clipboard.h` | yes | `Clipboard`: `start(onChange)`, `setText()` |
 | `src/host/clipboard_win.cpp` | Windows | Message-only window + `AddClipboardFormatListener` |
-| `src/host/clipboard_mac.mm` | macOS | Timer polling `NSPasteboard.changeCount`, on the main queue in the GUI |
+| `src/host/clipboard_mac.mm` | macOS | Timer polling `NSPasteboard.changeCount` |
+| `src/common/pasteboard_mac.h` | macOS | `pasteboardQueue()`: where everything that touches `NSPasteboard` runs |
 | `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
 | `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
+| `src/common/paths_mac.mm` | macOS | `pathToUtf8()` with composed accents (NFC): macOS often stores them split |
 | `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
 | `src/common/clip_transfer.*` | yes | `ClipTransfer`: announce copied files (`ClipFiles`), serve/consume `Pull*` |
-| `src/common/clipfiles.h` | yes | OS clipboard side: `onCopy` (paths copied locally), `offer` (peer's list) |
+| `src/common/clipfiles.h` | yes | OS clipboard side: `onCopy` (paths copied locally), `offer` (peer's list), `Download` (where files must come first) |
 | `src/common/clipfiles_win.cpp` | Windows | CF_HDROP detection; OLE data object with FileGroupDescriptorW + FileContents IStreams |
+| `src/common/clipfiles_mac.mm` | macOS | Polls for file URLs; downloads the peer's files, then puts them on the pasteboard |
 | `src/common/clipfiles_none.cpp` | other | Stub: `create()` returns nullptr |
 | `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
 | `src/host/main.cpp` | yes | `rdesk-host` CLI; the Windows-only bits are behind `#ifdef _WIN32` |
@@ -126,8 +133,9 @@ Dear ImGui is fetched with git at configure time (network needed once).
   Conventions. The host already wires it up in `host_server.cpp`.
 - **Files on the clipboard** (`clipfiles.h`, used by host *and* viewer): `onCopy(paths)` when
   files are copied locally (absolute paths; `ClipTransfer` walks folders), `offer(listId,
-  entries)` to make the peer's files pasteable, `open` to pull one. Data moves only on paste
-  on Windows; "macOS: what is left" says how a Mac could do it.
+  entries)` to make the peer's files pasteable, `open` to pull one. On Windows data moves only
+  on paste. A Mac downloads first and reports through `download()`; the GUI shows that and calls
+  `startDownload()` / `cancelDownload()`.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
   arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
   re-encodes the last image a few times while the screen is idle, to sharpen it).
@@ -149,9 +157,20 @@ Dear ImGui is fetched with git at configure time (network needed once).
 - **`h264_videotoolbox` needs `AV_CODEC_FLAG_LOW_DELAY`.** Without it FFmpeg returns each picture
   only with the next `encode()`. With it `encode()` waits for the hardware, about 18 ms at
   3024×1964, so `--fps 60` reaches 47 fps. A single change shows after ~45 ms (without: ~65 ms).
-- **`NSPasteboard` crashes when two threads use it at once** (macOS 27.2). In the GUI, SDL uses it
-  on the main thread, so `clipboard_mac.mm` does too. It must never wait for the main queue: the
-  GUI's main thread waits for the session to end in `HostServer::stop()`.
+- **`NSPasteboard` crashes when two threads use it at once** (macOS 27.2). So everything that
+  touches it runs on `pasteboardQueue()`: the main queue in the GUI, where SDL uses it too. Never
+  wait for that queue: the GUI's main thread waits for the session to end in `HostServer::stop()`.
+- **Pasting files:** Finder has no lazy paste (file promises are for drag and drop only), so
+  `clipfiles_mac.mm` downloads into `$TMPDIR/rdesk-clip/XXXXXX` first: up to `pasteLimit` (200 MB)
+  by itself, more after a click (`Waiting`), because copying a huge folder on a PC mustn't fill the
+  Mac's disk unasked. It never replaces something newer on the pasteboard, seen by the
+  `changeCount` from when the download was wanted: then the files are dropped, or, if the user had
+  asked for them, `Held`. A download is complete or it fails; there are no partial folders.
+- **Received files carry a marker type** on the pasteboard (`rdesk.received-files`, the value is
+  their folder). No rdesk announces those, or two sessions on one Mac would send them back and forth.
+- **Downloaded files outlive the session**, so they can still be pasted. The next session or
+  download removes folders that left the pasteboard more than an hour ago (a paste to a slow disk
+  may still be reading); macOS removes the rest after three days.
 - **Pointer:** `grab()` polls it, the position 60 times a second and the shape 20 times.
   `NSCursor.currentSystemCursor` works on any thread and without a permission, but Apple says it
   will return nil one day: then the video includes the pointer (`showsCursor`) and no shape is
@@ -159,14 +178,16 @@ Dear ImGui is fetched with git at configure time (network needed once).
   a display that isn't shared counts as hidden.
 - **Viewer on Retina:** SDL takes a cursor's size in points, so `applyLocalCursor()` adds a second
   version with all the pixels. Without it macOS enlarges the small one and it looks blurry.
-- **Clipboard:** files copied in Finder also offer their names as text; `clipboard_mac.mm` skips
-  them. Newer macOS versions can ask the user before a program reads the clipboard
+- **Clipboard:** files copied in Finder also offer their names as text; host and viewer skip that
+  (`ClipFiles::textIsFileNames()`). Newer macOS versions can ask the user before a program reads the clipboard
   (`NSPasteboard.accessBehavior`); on the test Mac it is "always allow".
 - **Testing without the permission:** a process may always capture its own windows, through
   `getCurrentProcessShareableContentWithCompletionHandler:`. To test input safely, link
   `input_mac.mm` with your own `CGEventPost` that records the events. For the clipboard, redirect
-  `+[NSPasteboard generalPasteboard]` to a named pasteboard. `SDL_VIDEO_DRIVER=dummy` runs the
-  viewer without a window and without the real clipboard. Pass `--files-dir`. Run such captures
+  `+[NSPasteboard generalPasteboard]` to a named pasteboard, in the finished programs with a
+  library in `DYLD_INSERT_LIBRARIES`. `SDL_VIDEO_DRIVER=dummy` runs the viewer without a window, but
+  copied files still go through the real clipboard unless you do that or pass `--no-clipboard`.
+  `NSTemporaryDirectory()` ignores `TMPDIR`; interpose it too. Pass `--files-dir`. Run such captures
   one at a time: of two that start together, macOS refuses both ("declined TCCs", -3801).
 - **Testing keys in the viewer** without taking the user's focus: send SDL's window an
   `NSWindowDidBecomeKeyNotification` (without the focus SDL drops key-downs), then post real
@@ -175,30 +196,19 @@ Dear ImGui is fetched with git at configure time (network needed once).
 
 ## macOS: what is left
 
-The first plan (viewer and GUI, then the host) is done, except for this:
+The first plan (viewer and GUI, then the host, then files on the clipboard) is done. Open:
 
-1. **Files on the clipboard:** `src/common/clipfiles_mac.mm`, for the host *and* the viewer.
-   Detect copies by polling `changeCount` for `NSPasteboardTypeFileURL` items → `onCopy(paths)`.
-   Finder has no lazy "virtual file" paste (file promises exist only for drag and drop), so
-   `offer()` must download first: pull the list with `open` into a per-list temp folder (e.g.
-   `~/Library/Caches/rdesk/clip/<listId>/`), then write those file URLs to the pasteboard and
-   record its `changeCount` (no echo). Ask the user for a size limit (e.g. automatic up to
-   ~200 MB, otherwise skip with a log line) so copying a huge folder on Windows doesn't silently
-   download it. Delete the temp folder on disconnect / next list. Keep the teardown order:
-   `ClipTransfer::close()` first, so a running download fails fast. The pasteboard rule above
-   (one thread; in the GUI the main one, never waited for) applies here too. In CMake, use it
-   instead of `clipfiles_none.cpp` in `rdesk_common` and link AppKit there; the feature bit and
-   the GUI's wording follow `ClipFiles::create()` by themselves.
-2. **App bundle for the GUI:** started from Terminal, `rdesk` uses Terminal's permissions. To
+1. **App bundle for the GUI:** started from Terminal, `rdesk` uses Terminal's permissions. To
    have its own it needs `MACOSX_BUNDLE`, an `Info.plist` with a fixed bundle id, and a stable
    signing identity: macOS ties the grant to the code signature, so ad-hoc re-signed rebuilds
    can lose it and must be re-approved.
-3. **Tests between two machines,** in both directions, after a rebuild on Windows: real mouse and
+2. **Tests between two machines,** in both directions, after a rebuild on Windows: real mouse and
    keyboard (drags, double clicks, shortcuts with Cmd and Ctrl swapped and not, non-US keys;
    scrolling 1 line per notch on the Mac may turn out too slow), clipboard with Vietnamese and
-   multi-line text, dropped files and *Send files...*, remote cursor shapes. They are also the
+   multi-line text, files copied and pasted between Explorer and Finder (small, large, folders),
+   dropped files and *Send files...*, remote cursor shapes. They are also the
    first real test of everything marked "one PC" in Status.
-4. **On the Mac host while connected:** change the resolution, let the display sleep, and stop
+3. **On the Mac host while connected:** change the resolution, let the display sleep, and stop
    the sharing from the menu bar (the viewer should be disconnected).
 
 ## Conventions
@@ -215,13 +225,12 @@ The first plan (viewer and GUI, then the host) is done, except for this:
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.
 - Files on the clipboard: copying announces only names/sizes (`ClipFiles`); data moves when
-  pasted (`PullOpen` → `PullData`… → `PullEnd`, acked like dropped files). Owners serve only
+  pasted, or on macOS just before (`PullOpen` → `PullData`… → `PullEnd`, acked like dropped files). Owners serve only
   entries of the list they announced last; pullers run every path component through
   `sanitizeClipPath()` (tests in `tests/sanitize_test.cpp`). Teardown order matters: call
   `ClipTransfer::close()` before destroying `ClipFiles`, or a paste blocked in `IStream::Read`
-  on the clipboard thread deadlocks the join. Needs host `files` + `clipboard` (Welcome
-  feature bit `kFeatureClipFiles`). macOS plan: poll NSPasteboard for file URLs; to paste,
-  pull into a temp folder first and put file URLs on the pasteboard (Finder has no lazy paste).
+  on the clipboard thread deadlocks the join (on macOS: it waits for a running download). Needs
+  host `files` + `clipboard` (Welcome feature bit `kFeatureClipFiles`).
 - Clipboard rules (both platforms, both ends): wire text is UTF-8 with `\n` line endings
   (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
   loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before

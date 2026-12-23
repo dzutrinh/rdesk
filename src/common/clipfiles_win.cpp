@@ -428,5 +428,6 @@ class WinClipFiles final : public ClipFiles {
 }  // namespace
 
 std::unique_ptr<ClipFiles> ClipFiles::create() { return std::make_unique<WinClipFiles>(); }
+bool ClipFiles::textIsFileNames() { return false; }  // Explorer copies files without text
 
 }  // namespace rd

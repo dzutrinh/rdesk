@@ -10,11 +10,12 @@ The viewer (SDL3) displays the stream and sends mouse/keyboard input back, which
 injects with `SendInput` or Quartz events.
 
 **Files** go both ways. Drop files on the viewer window (or use *Send files...*) to send
-them to the host's `Downloads\rdesk`. Or simply **copy files in Explorer on one side and
-paste them on the other** (folders too): copying only announces names and sizes; the data
-is pulled when you paste, with Explorer's usual progress dialog. Both need the host's
-*Allow file transfer* (and clipboard) option; the host logs every file that leaves it.
-Copy and paste of files needs Windows on both sides for now.
+them to the host's `Downloads\rdesk`. Or simply **copy files in Explorer or Finder on one
+side and paste them on the other** (folders too). To a PC, copying only announces names and
+sizes; the data is pulled when you paste, with Explorer's usual progress dialog. Finder can
+only paste files that are on the Mac already, so a Mac downloads them when they are copied:
+up to 200 MB by itself, more when you click *Download* in the rdesk window. Both need the
+host's *Allow file transfer* (and clipboard) option; the host logs every file that leaves it.
 
 The remote mouse pointer isn't part of the video: the host sends its position and shape
 separately. In view-only mode the viewer draws it where it is on the remote screen; while
@@ -74,6 +75,8 @@ One window with two panels:
 - **Control a remote computer:** address (`192.168.1.20` or `host:port`), password, *Connect*.
   The remote screen then fills the window under a toolbar: *Disconnect*, *View only*,
   *Send files...*, *Full screen*, and live fps/bitrate. Dropping files on the window sends them.
+  On a Mac, a small box over the picture asks before large copied files are downloaded, and
+  shows the progress. (When the Mac is the one being controlled, that is in the first panel.)
 
 Recent addresses and options are kept in `%APPDATA%\rdesk\rdesk\settings.ini`
 (`~/Library/Application Support/rdesk/rdesk` on macOS). Passwords are never saved.
@@ -84,7 +87,7 @@ On the machine to be controlled:
 
 ```
 rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only] [--no-clipboard]
-           [--no-files] [--files-dir DIR]
+           [--no-files] [--files-dir DIR] [--paste-limit MB]
            [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 70]
 ```
 
@@ -109,7 +112,7 @@ On the controlling machine:
 
 ```
 rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
-             [--no-swap-keys] [--seconds N] [--save last.jpg] [--send FILE]...
+             [--no-swap-keys] [--paste-limit MB] [--seconds N] [--save last.jpg] [--send FILE]...
 ```
 
 **Keys:** shortcuts work as on the computer you're sitting at. When only one of the two is a
@@ -128,8 +131,15 @@ turns it off. Host `--view-only` ignores the viewer's mouse, keyboard *and* clip
 sent, encrypted, to the host's `Downloads/rdesk` folder (`--files-dir` changes it). Progress
 and the result show in the window title. Names are sanitized and never overwrite an existing
 file (`report (1).pdf`); half-received files are deleted if the connection drops. Host
-`--no-files` or `--view-only` refuses them. Folders and host → viewer transfers aren't
-supported yet.
+`--no-files` or `--view-only` refuses them. Folders can't be dropped, and nothing can be
+dropped from the host to the viewer: copy and paste instead.
+
+**Copied files on a Mac:** once they are downloaded they are on the clipboard like any others,
+and can still be pasted after disconnecting. If you copy something else during the download,
+that stays on the clipboard. The command-line programs can't ask about large files: they
+download up to `--paste-limit` MB (200 if you don't set it) and only report anything larger.
+Until they are cleaned up, by a later session or by macOS after three days, the files take
+space in a temporary folder.
 
 `--stats` prints fps, bitrate and decode time every 5 s (and clipboard transfers). `--seconds N` quits after N
 seconds and `--save` writes the last picture shown as a JPEG on exit (handy for tests).
@@ -158,7 +168,9 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/host/permission_mac.h` | Names the app that needs the macOS permissions |
 | `src/host/file_receiver.*` | Receives dropped files (portable) |
 | `src/common/clip_transfer.*` | Files on the clipboard: announce lists, pull on paste (portable) |
-| `src/common/clipfiles_win.cpp` | Detects copied files; offers the peer's as virtual files (OLE) |
+| `src/common/clipfiles.h`, `clipfiles_win.cpp` | Detects copied files; offers the peer's as virtual files (OLE) |
+| `src/common/clipfiles_mac.mm` | The same for Finder, which needs the peer's files downloaded first |
+| `src/common/paths.h`, `paths_mac.mm` | UTF-8 paths; accents as single characters, as other systems expect |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
 | `src/viewer/menu_keys*` | Keeps Cmd+Q, Cmd+W... from the viewer's own menu (macOS) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
@@ -179,6 +191,8 @@ Cmd and Ctrl before sending, if the host says it is a Mac and the viewer isn't, 
 - Windows: UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
 - System shortcuts (Alt+Tab and the Win key; Cmd+Tab and Cmd+Space on a Mac) are handled by the
   viewer's OS.
+- Files arrive with their name and content, but without dates, permissions and symbolic links.
+  Mac apps don't survive that: zip them first.
 
 ## Roadmap
 
@@ -188,6 +202,6 @@ Cmd and Ctrl before sending, if the host says it is a Mac and the viewer isn't, 
 4. ~~macOS host (ScreenCaptureKit, CGEvent, permissions)~~
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. ~~Clipboard text sync~~
-7. ~~File transfer, viewer → host (drag and drop)~~
+7. ~~File transfer: viewer → host (drag and drop), both ways (copy and paste)~~
 8. ~~GUI front-end (Dear ImGui)~~
 9. Folders and host → viewer files, multi-monitor, Windows service

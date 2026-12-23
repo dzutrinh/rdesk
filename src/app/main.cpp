@@ -180,6 +180,60 @@ void copyableValue(const char* label, const std::string& value) {
   ImGui::PopID();
 }
 
+// Files copied on the other computer. On macOS they are downloaded before they can be pasted, large
+// ones only when asked to; elsewhere there is never anything to show.
+bool worthShowing(const ClipFiles::Download& d) {
+  using State = ClipFiles::Download::State;
+  if (d.state == State::Running) return d.seconds > 0.4;  // small files are here before anyone looks
+  if (d.state == State::Ready) return d.took > 0.4 && d.seconds < 5;
+  return d.state != State::None;
+}
+
+std::string sizeText(uint64_t bytes) {
+  char s[32];
+  std::snprintf(s, sizeof s, bytes < 1'000'000'000 ? "%.1f MB" : "%.2f GB", bytes / (bytes < 1'000'000'000 ? 1e6 : 1e9));
+  return s;
+}
+
+template <class Session>  // HostServer or ViewerSession
+void showCopiedFiles(Session& session, const ClipFiles::Download& d) {
+  using State = ClipFiles::Download::State;
+  const std::string files = d.total.files == 1 ? "1 file" : std::to_string(d.total.files) + " files";
+  const std::string size = sizeText(d.total.bytes);
+  const char *start = nullptr, *cancel = "Dismiss";
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 24);
+  switch (d.state) {
+    case State::None: break;
+    case State::Waiting:
+      ImGui::Text("Copied on the other computer: %s, %s", files.c_str(), size.c_str());
+      start = "Download";
+      break;
+    case State::Running:
+      ImGui::Text("Downloading %s: %s of %s", files.c_str(), sizeText(d.done).c_str(), size.c_str());
+      ImGui::ProgressBar(d.total.bytes ? float(double(d.done) / d.total.bytes) : 0,
+                         ImVec2(ImGui::GetFontSize() * 20, 0));
+      cancel = "Cancel";
+      break;
+    case State::Ready:
+      ImGui::TextColored(kGreen, "%s, %s: ready to paste", files.c_str(), size.c_str());
+      cancel = nullptr;
+      break;
+    case State::Held:
+      ImGui::Text("Downloaded: %s, %s. Something else was copied meanwhile and is still on the clipboard.",
+                  files.c_str(), size.c_str());
+      start = "Copy the files";
+      break;
+    case State::Failed:
+      ImGui::TextColored(kRed, "Download failed: %s", d.error.c_str());
+      start = "Try again";
+      break;
+  }
+  ImGui::PopTextWrapPos();
+  if (start && ImGui::Button(start)) session.downloadCopied();
+  if (start) ImGui::SameLine();
+  if (cancel && ImGui::Button(cancel)) session.dismissCopied();
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -227,6 +281,7 @@ int main(int, char**) {
   // Host state
 #if RDESK_HAS_HOST
   HostServer host(logLine);
+  bool hostAsked = false;  // the user was told that a download waits
 #endif
   char hostPassword[64];
   std::snprintf(hostPassword, sizeof hostPassword, "%s", randomPassword().c_str());
@@ -257,6 +312,7 @@ int main(int, char**) {
     cfg.viewOnly = settings.viewOnly;
     cfg.clipboard = settings.viewerClipboard;
     cfg.swapKeys = settings.swapKeys;
+    cfg.canAsk = true;
     connectError.clear();
     endMessage.clear();
     connectedTo = address;
@@ -331,6 +387,14 @@ int main(int, char**) {
     else
       io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
 
+#if RDESK_HAS_HOST
+    // Whoever controls this computer sees the Dock icon jump, even if the window is hidden.
+    const ClipFiles::Download hostCopied = host.copiedFiles();
+    const bool hostAsks = hostCopied.state == ClipFiles::Download::State::Waiting;
+    if (hostAsks && !hostAsked) SDL_FlashWindow(window, SDL_FLASH_BRIEFLY);
+    hostAsked = hostAsks;
+#endif
+
     // ---- UI ----
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
@@ -379,6 +443,17 @@ int main(int, char**) {
       }
       toolbarH = ImGui::GetWindowHeight();
       ImGui::End();
+      const ClipFiles::Download copied = session ? session->copiedFiles() : ClipFiles::Download{};
+      if (worthShowing(copied)) {  // on top of the picture, which would jump if this took room from it
+        const float gap = 10 * uiScale;
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - gap, vp->Pos.y + toolbarH + gap),
+                                ImGuiCond_Always, ImVec2(1, 0));
+        ImGui::Begin("##copied", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
+        showCopiedFiles(*session, copied);
+        ImGui::End();
+      }
     } else {
       ImGui::SetNextWindowPos(vp->WorkPos);
       ImGui::SetNextWindowSize(vp->WorkSize);
@@ -425,6 +500,7 @@ int main(int, char**) {
             cfg.clipboard = settings.hostClipboard;
             cfg.files = settings.hostFiles;
             cfg.filesDir = settings.filesDir;
+            cfg.canAsk = true;
             hostError.clear();
             if (strlen(hostPassword) < 6) hostError = "Use a password of at least 6 characters.";
             else if (hostPort <= 0 || hostPort > 65535) hostError = "Port must be 1-65535.";
@@ -463,6 +539,10 @@ int main(int, char**) {
             ImGui::TextColored(kDim, "Received files: %s", hs.filesDir.c_str());
             ImGui::SameLine();
             if (ImGui::SmallButton("Open")) openFolder(hs.filesDir);
+          }
+          if (worthShowing(hostCopied)) {
+            ImGui::Spacing();
+            showCopiedFiles(host, hostCopied);
           }
         }
 #else

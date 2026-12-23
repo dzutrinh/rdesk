@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 
+#include "common/clipfiles.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/secure.h"
@@ -28,6 +29,8 @@ struct HostConfig {
   bool clipboard = true;
   bool files = true;
   std::string filesDir;   // UTF-8; empty = Downloads/rdesk
+  uint64_t pasteLimit = kPasteLimit;  // files copied on the viewer: see ClipFiles::Callbacks
+  bool canAsk = false;                // the app shows copiedFiles() and its buttons
   bool logStats = false;  // log fps/bitrate every 5 s
 };
 
@@ -60,6 +63,11 @@ class HostServer {
   bool running() const { return running_; }
   HostStatus status() const;
 
+  // Files copied on the viewer, where they must be downloaded before they can be pasted.
+  ClipFiles::Download copiedFiles() const;
+  void downloadCopied();
+  void dismissCopied();
+
  private:
   void acceptLoop();
   void openFilesFolder();
@@ -79,6 +87,7 @@ class HostServer {
   std::condition_variable cv_;  // interrupts the backoff wait on stop()
   HostStatus status_;
   Socket* session_ = nullptr;   // current viewer socket, for disconnect()
+  ClipFiles* clipFiles_ = nullptr;  // of the current session
 };
 
 }  // namespace rd

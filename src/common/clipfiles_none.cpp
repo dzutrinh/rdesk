@@ -5,5 +5,6 @@
 namespace rd {
 
 std::unique_ptr<ClipFiles> ClipFiles::create() { return nullptr; }
+bool ClipFiles::textIsFileNames() { return false; }
 
 }  // namespace rd

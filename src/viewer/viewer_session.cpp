@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 
 #include "common/paths.h"
 
@@ -45,6 +44,15 @@ void ViewerSession::post(Sint32 code) {
   ev.type = sdlEventType();
   ev.user.code = code;
   SDL_PushEvent(&ev);
+}
+
+void ViewerSession::report(const std::string& line) {
+  if (log_) log_(line);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    status_ = line;
+  }
+  post(kStatus);
 }
 
 std::string ViewerSession::endReason() const {
@@ -112,14 +120,7 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
   keysDiffer_ = hostUsesCmd != weUseCmd;
   swapKeys_ = cfg.swapKeys;
 
-  files_ = std::make_unique<FileSender>(*chan_, [this](const std::string& line) {
-    if (log_) log_(line);
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      status_ = line;
-    }
-    post(kStatus);
-  });
+  files_ = std::make_unique<FileSender>(*chan_, [this](const std::string& line) { report(line); });
   // Files on the clipboard, both ways, if the host allows file transfer and this OS
   // has them (--pull-dir works everywhere).
   const bool hostAllows = features & kFeatureClipFiles;
@@ -133,7 +134,9 @@ bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
     ClipTransfer* x = clipXfer_.get();
     cb.onCopy = [x](const std::vector<std::filesystem::path>& paths) { x->announce(paths); };
     cb.open = clipXfer_->opener();
-    cb.log = log_;
+    cb.log = [this](const std::string& line) { report(line); };
+    cb.pasteLimit = cfg.pasteLimit;
+    cb.canAsk = cfg.canAsk;
     if (!clipFiles_->start(cb)) clipFiles_.reset();
   }
   {
@@ -337,18 +340,8 @@ void ViewerSession::receiveLoop() {
 }
 
 void ViewerSession::onRemoteFiles(uint32_t listId, const std::vector<ClipEntry>& entries) {
-  size_t files = 0;
-  uint64_t total = 0;
-  for (const auto& e : entries)
-    if (!e.folder) { ++files; total += e.size; }
-  char line[160];
-  std::snprintf(line, sizeof line, "host copied %zu file(s), %.1f MB: paste to receive", files, total / 1e6);
-  if (log_) log_(line);
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    status_ = line;
-  }
-  post(kStatus);
+  const ClipTotal total = clipTotal(entries);
+  report("host copied " + total.text() + ": " + (clipFiles_ ? clipFiles_->offerHint(total.bytes) : "downloading"));
   if (clipFiles_) clipFiles_->offer(listId, entries);
   if (!cfg_.pullDir.empty() && !pulling_.exchange(true)) {
     if (pullThread_.joinable()) pullThread_.join();
@@ -369,20 +362,10 @@ void ViewerSession::pullAll(uint32_t listId, std::vector<ClipEntry> entries) {
     if (entries[i].folder) { fs::create_directories(target, ec); continue; }
     fs::create_directories(target.parent_path(), ec);
     if (fs::exists(target, ec)) { if (log_) log_("pull: exists, skipped " + entries[i].path); ++failed; continue; }
-    auto reader = open(listId, i);
-    std::ofstream out(target, std::ios::binary);
-    if (!reader || !out) { if (log_) log_("pull: cannot start " + entries[i].path); ++failed; continue; }
-    std::vector<char> buf(64 << 10);
-    long long n;
-    while ((n = reader->read(buf.data(), buf.size())) > 0) out.write(buf.data(), n);
-    out.close();
-    if (n < 0 || !out) {
-      fs::remove(target, ec);
-      if (log_) log_("pull: failed " + entries[i].path + ": " + reader->error());
-      ++failed;
-    } else {
-      ++ok;
-    }
+    std::string err;
+    if (pullFile(open, listId, i, target, err)) { ++ok; continue; }
+    if (log_) log_("pull: failed " + entries[i].path + ": " + err);
+    ++failed;
   }
   if (log_) log_("pull: " + std::to_string(ok) + " file(s) saved, " + std::to_string(failed) + " failed");
   pulling_ = false;
@@ -449,7 +432,9 @@ bool ViewerSession::handleEvent(const SDL_Event& ev, bool pointerAllowed, bool k
       if (ev.drop.data) sendFile(ev.drop.data);
       return true;
     case SDL_EVENT_CLIPBOARD_UPDATE: {  // local clipboard -> host
-      if (!cfg_.clipboard || ev.clipboard.owner || !clipInit_ || !SDL_HasClipboardText()) return false;
+      if (!cfg_.clipboard || ev.clipboard.owner || !clipInit_ || !SDL_HasClipboardText() ||
+          ClipFiles::textIsFileNames())
+        return false;
       char* raw = SDL_GetClipboardText();
       std::string text = toLf(raw ? raw : "");
       SDL_free(raw);

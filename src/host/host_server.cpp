@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "common/clip_transfer.h"
-#include "common/clipfiles.h"
 #include "common/jpeg.h"
 #include "common/paths.h"
 #include "common/video.h"
@@ -56,6 +55,21 @@ void HostServer::setStatus(const std::function<void(HostStatus&)>& f) {
 HostStatus HostServer::status() const {
   std::lock_guard<std::mutex> lock(mu_);
   return status_;
+}
+
+ClipFiles::Download HostServer::copiedFiles() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return clipFiles_ ? clipFiles_->download() : ClipFiles::Download{};
+}
+
+void HostServer::downloadCopied() {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (clipFiles_) clipFiles_->startDownload();
+}
+
+void HostServer::dismissCopied() {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (clipFiles_) clipFiles_->cancelDownload();
 }
 
 bool HostServer::start(const HostConfig& cfg, std::string& err) {
@@ -336,17 +350,24 @@ void HostServer::serveViewer(Socket& sock) {
     cb.onCopy = [&clipXfer](const std::vector<std::filesystem::path>& paths) { clipXfer.announce(paths); };
     cb.open = clipXfer.opener();
     cb.log = logLine;
+    cb.pasteLimit = cfg_.pasteLimit;
+    cb.canAsk = cfg_.canAsk;
     if (!clipFiles->start(cb)) {
       logf("clipboard files unavailable");
       clipFiles.reset();
     }
   }
   clipXfer.setListHandler([&clipFiles, logLine](uint32_t id, const std::vector<ClipEntry>& entries) {
-    size_t n = 0;
-    for (const auto& e : entries) n += !e.folder;
-    logLine("viewer copied " + std::to_string(n) + " file(s): paste them here to receive them");
-    if (clipFiles) clipFiles->offer(id, entries);
+    if (!clipFiles) return;
+    const ClipTotal total = clipTotal(entries);
+    logLine("viewer copied " + total.text() + ": " + clipFiles->offerHint(total.bytes));
+    clipFiles->offer(id, entries);
   });
+  auto showClipFiles = [this](ClipFiles* files) {  // to copiedFiles()
+    std::lock_guard<std::mutex> lock(mu_);
+    clipFiles_ = files;
+  };
+  showClipFiles(clipFiles.get());
 
   std::thread inputThread(inputLoop, std::ref(s), std::ref(alive), std::ref(wantKey),
                           clipboard.get(), std::ref(files), std::ref(clipXfer), cfg_.viewOnly,
@@ -474,8 +495,9 @@ void HostServer::serveViewer(Socket& sock) {
   alive = false;
   sock.shutdown();
   inputThread.join();
-  clipXfer.close();   // wakes a paste blocked on the clipboard thread...
-  clipFiles.reset();  // ...so this can take our files off the clipboard and stop
+  showClipFiles(nullptr);
+  clipXfer.close();   // wakes a paste blocked on the clipboard thread, or a download...
+  clipFiles.reset();  // ...so this can stop
   logf("viewer disconnected");
 }
 
