@@ -12,6 +12,7 @@ constexpr int kSendFlags = 0;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using sock_t = int;
@@ -37,6 +38,35 @@ bool netInit() {
 #else
   return true;
 #endif
+}
+
+std::string localIPv4() {
+  sock_t s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == static_cast<sock_t>(-1)) return {};
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(53);
+  inet_pton(AF_INET, "192.0.2.1", &dst.sin_addr);  // TEST-NET-1: never actually contacted
+  std::string out;
+  if (::connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0) {
+    sockaddr_in me{};
+    socklen_t len = sizeof me;
+    char buf[INET_ADDRSTRLEN] = {};
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&me), &len) == 0 &&
+        inet_ntop(AF_INET, &me.sin_addr, buf, sizeof buf))
+      out = buf;
+  }
+  closeSock(s);
+  return out == "0.0.0.0" ? std::string() : out;
+}
+
+bool Socket::waitReadable(int ms) {
+  if (fd_ == -1) return false;
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(S(fd_), &set);
+  timeval tv{ms / 1000, (ms % 1000) * 1000};
+  return ::select(static_cast<int>(S(fd_)) + 1, &set, nullptr, nullptr, &tv) > 0;
 }
 
 Socket& Socket::operator=(Socket&& o) noexcept {

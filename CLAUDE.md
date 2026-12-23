@@ -8,18 +8,23 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
   host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
   video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways, file transfer
-  viewer → host (drop on window / `--send`).
+  viewer → host (drop on window / `--send`), and the `rdesk` GUI app (Dear ImGui v1.92.9 via
+  CMake `FetchContent`) that hosts and views in one window.
   Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
   nvenc/qsv/mf/libx264 streams and decodes correctly; clipboard both directions, no echo
   loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified);
   files: 200 MB byte-identical at ~430 MB/s loopback, Unicode names, duplicates, refusals,
   .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
-- **Done on macOS** (macOS 27, M4 Pro, Apple Clang 21): host and viewer with the same features.
-  Tested on one Mac: login, wrong password, version mismatch, a picture of the whole desktop
-  (before H.264 was merged), a test window at 3024×1964 and 30 fps through `h264_videotoolbox`
-  and JPEG, clipboard both ways without echo (on a private pasteboard), files (200 MB
-  byte-identical, bad names, refusals, .part cleanup), and the input code with a recorder in
-  place of `CGEventPost`: AppKit understands its typing, shortcuts, clicks, drags and scrolling.
+  GUI tested on one PC: sharing (connect, live stats, file received, disconnect), viewing
+  (connect, view-only, full screen, disconnect, wrong-password error, recent list).
+- **Done on macOS** (macOS 27, M4 Pro, Apple Clang 21): host, viewer and GUI with the same
+  features. Tested on one Mac: login, wrong password, version mismatch, a picture of the whole
+  desktop (before H.264 was merged), a test window at 3024×1964 and 30 fps through
+  `h264_videotoolbox` and JPEG, clipboard both ways without echo (on a private pasteboard),
+  files (200 MB byte-identical, bad names, refusals, .part cleanup), and the input code with a
+  recorder in place of `CGEventPost`: AppKit understands its typing, shortcuts, clicks, drags
+  and scrolling. GUI, driven by a script: missing permissions, sharing (also minimized), Copy
+  buttons, stopping with a viewer connected, viewing, view-only, a dropped file.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
 - **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
   Mac host answers a request, and a new decoder can start from that picture.
@@ -44,12 +49,15 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/permission_mac.h` | macOS | Name of the app that needs the permissions, for the messages |
 | `src/host/clipboard.h` | yes | `Clipboard`: `start(onChange)`, `setText()` |
 | `src/host/clipboard_win.cpp` | Windows | Message-only window + `AddClipboardFormatListener` |
-| `src/host/clipboard_mac.mm` | macOS | Background thread polling `NSPasteboard.changeCount` |
+| `src/host/clipboard_mac.mm` | macOS | Timer polling `NSPasteboard.changeCount`, on the main queue in the GUI |
 | `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
 | `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
 | `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
-| `src/host/main.cpp` | yes | Host loop; the Windows-only bits are behind `#ifdef _WIN32` |
-| `src/viewer/main.cpp` | yes | SDL3 window, sends input |
+| `src/host/host_server.*` | yes | `HostServer`: accept loop, auth + backoff, stream, input, clipboard, files; status for the GUI |
+| `src/host/main.cpp` | yes | `rdesk-host` CLI; the Windows-only bits are behind `#ifdef _WIN32` |
+| `src/viewer/viewer_session.*` | yes | `ViewerSession`: connect (blocking, any thread), decode, `update`/`render`/`handleEvent` on the UI thread |
+| `src/viewer/main.cpp` | yes | `rdesk-viewer` CLI |
+| `src/app/main.cpp` | yes | `rdesk` GUI. Hosting is compiled in when the `rdesk_host` target exists (`RDESK_HAS_HOST`) |
 
 ## Build
 
@@ -93,8 +101,9 @@ cmake -S . -B build -G Ninja && cmake --build build
   Terminal, or whatever runs the shell. `checkAccess()` reports at startup what is missing and
   for which app. The Terminal panel in the Claude app counts as Claude, not as Terminal.
 - **Downloads folder:** macOS may ask before that app can open it, and the host then waits for
-  the answer. `openFilesFolder()` triggers this at startup; on the input thread it would block
-  the very mouse and keyboard needed to answer. (The prompt itself hasn't come up in a test.)
+  the answer. `openFilesFolder()` triggers this when sharing starts, on the accept thread: the
+  input thread would block the very mouse and keyboard needed to answer, the main thread the
+  GUI. (The prompt itself hasn't come up in a test.)
 - **Quartz takes injected events literally.** Click counts, drag events, modifier flags and the
   Caps Lock latch are all worked out in `input_mac.mm`; Windows does that by itself.
 - **ScreenCaptureKit can lose a reply for good** when two processes start capturing at the same
@@ -103,6 +112,9 @@ cmake -S . -B build -G Ninja && cmake --build build
 - **`h264_videotoolbox` needs `AV_CODEC_FLAG_LOW_DELAY`.** Without it FFmpeg returns each picture
   only with the next `encode()`. With it `encode()` waits for the hardware, about 18 ms at
   3024×1964, so `--fps 60` reaches 47 fps. A single change shows after ~45 ms (without: ~65 ms).
+- **`NSPasteboard` crashes when two threads use it at once** (macOS 27.2). In the GUI, SDL uses it
+  on the main thread, so `clipboard_mac.mm` does too. It must never wait for the main queue: the
+  GUI's main thread waits for the session to end in `HostServer::stop()`.
 - **Clipboard:** files copied in Finder also offer their names as text; `clipboard_mac.mm` skips
   them. Newer macOS versions can ask the user before a program reads the clipboard
   (`NSPasteboard.accessBehavior`); on the test Mac it is "always allow".
@@ -125,7 +137,11 @@ cmake -S . -B build -G Ninja && cmake --build build
 - C++20, no exceptions in the hot path; functions report failure with `bool` or `Result`.
 - Platform code lives behind the interfaces in `capture.h` / `input.h`; keep `#ifdef`s out of
   shared code where a separate file will do.
-- Testing on one machine: always pass `--view-only`, or injected input feeds back into itself.
+- Testing on one machine: always pass `--view-only` (GUI: tick *View only*), or injected input
+  feeds back into itself.
+- The GUI draws with ImGui inside SDL: forward events to the session only when ImGui doesn't
+  want them (`io.WantCaptureMouse` / `WantCaptureKeyboard`), and destroy the `ViewerSession`
+  before the renderer (it owns a texture).
 - Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.

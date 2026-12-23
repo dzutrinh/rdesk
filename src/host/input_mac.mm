@@ -197,7 +197,7 @@ bool checkAccess(std::string& err) {
   err = "Accessibility permission is missing, so remote mouse and keyboard input won't work.\n"
         "  1. Open System Settings > Privacy & Security > Accessibility.\n"
         "  2. Turn it on for " + permissionApp() + ".\n"
-        "  3. Start rdesk-host again. (Or use --view-only to share without control.)";
+        "  3. Start sharing again. (Not needed for view-only sharing.)";
   return false;
 }
 

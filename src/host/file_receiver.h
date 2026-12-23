@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <string>
@@ -21,8 +22,10 @@ std::string sanitizeFileName(const std::string& requested);
 
 class FileReceiver {
  public:
+  using Log = std::function<void(const std::string&)>;
   // If `enabled` is false every transfer is refused with `refuseReason`.
-  FileReceiver(SecureChannel& ch, std::filesystem::path dir, bool enabled, std::string refuseReason);
+  FileReceiver(SecureChannel& ch, std::filesystem::path dir, bool enabled, std::string refuseReason,
+               Log log = {});
   ~FileReceiver();
   FileReceiver(const FileReceiver&) = delete;
   FileReceiver& operator=(const FileReceiver&) = delete;
@@ -48,6 +51,7 @@ class FileReceiver {
   std::filesystem::path dir_;
   bool enabled_;
   std::string refuseReason_;
+  Log log_;
   std::map<uint32_t, Incoming> active_;
 };
 

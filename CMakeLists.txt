@@ -15,6 +15,24 @@ pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
 find_package(SDL3 REQUIRED CONFIG)
 
+# Dear ImGui (GUI app). Pinned release; fetched at configure time.
+include(FetchContent)
+FetchContent_Declare(imgui
+  GIT_REPOSITORY https://github.com/ocornut/imgui.git
+  GIT_TAG        v1.92.9
+  GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(imgui)
+add_library(imgui STATIC
+  ${imgui_SOURCE_DIR}/imgui.cpp
+  ${imgui_SOURCE_DIR}/imgui_draw.cpp
+  ${imgui_SOURCE_DIR}/imgui_tables.cpp
+  ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
+)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui PUBLIC SDL3::SDL3)
+
 # ---- shared code (portable: Windows + macOS) ---------------------------------
 add_library(rdesk_common STATIC
   src/common/net.cpp
@@ -34,27 +52,29 @@ endif()
 
 # ---- host: the machine being controlled --------------------------------------
 if(WIN32)
-  add_executable(rdesk-host
-    src/host/main.cpp
+  add_library(rdesk_host STATIC
+    src/host/host_server.cpp
+    src/host/file_receiver.cpp
     src/host/capture_win.cpp
     src/host/input_win.cpp
     src/host/clipboard_win.cpp
-    src/host/file_receiver.cpp
   )
-  target_link_libraries(rdesk-host PRIVATE rdesk_common d3d11 dxgi)
+  target_link_libraries(rdesk_host PUBLIC rdesk_common d3d11 dxgi)
+  add_executable(rdesk-host src/host/main.cpp)
+  target_link_libraries(rdesk-host PRIVATE rdesk_host)
 elseif(APPLE)
   enable_language(OBJCXX)
   set(CMAKE_OBJCXX_STANDARD 20)
   set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-  add_executable(rdesk-host
-    src/host/main.cpp
+  add_library(rdesk_host STATIC
+    src/host/host_server.cpp
+    src/host/file_receiver.cpp
     src/host/capture_mac.mm
     src/host/input_mac.mm
     src/host/clipboard_mac.mm
-    src/host/file_receiver.cpp
   )
-  target_compile_options(rdesk-host PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-  target_link_libraries(rdesk-host PRIVATE rdesk_common
+  target_compile_options(rdesk_host PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(rdesk_host PUBLIC rdesk_common
     "-framework ScreenCaptureKit"
     "-framework CoreGraphics"
     "-framework CoreMedia"
@@ -65,14 +85,28 @@ elseif(APPLE)
     "-framework Carbon"
     "-framework IOKit"
   )
+  add_executable(rdesk-host src/host/main.cpp)
+  target_link_libraries(rdesk-host PRIVATE rdesk_host)
 endif()
 
 # ---- viewer: the machine doing the controlling -------------------------------
-add_executable(rdesk-viewer src/viewer/main.cpp src/viewer/file_sender.cpp)
-target_link_libraries(rdesk-viewer PRIVATE rdesk_common SDL3::SDL3)
+add_library(rdesk_viewer STATIC src/viewer/viewer_session.cpp src/viewer/file_sender.cpp)
+target_link_libraries(rdesk_viewer PUBLIC rdesk_common SDL3::SDL3)
+add_executable(rdesk-viewer src/viewer/main.cpp)
+target_link_libraries(rdesk-viewer PRIVATE rdesk_viewer)
 
 # ---- tests --------------------------------------------------------------------
 enable_testing()
 add_executable(rdesk-tests tests/sanitize_test.cpp src/host/file_receiver.cpp)
 target_link_libraries(rdesk-tests PRIVATE rdesk_common)
 add_test(NAME sanitize COMMAND rdesk-tests)
+
+# ---- rdesk: the GUI app (share this computer + control others) ----------------
+add_executable(rdesk WIN32 src/app/main.cpp)
+target_link_libraries(rdesk PRIVATE rdesk_viewer imgui)
+if(TARGET rdesk_host)
+  target_link_libraries(rdesk PRIVATE rdesk_host)
+  target_compile_definitions(rdesk PRIVATE RDESK_HAS_HOST=1)
+else()
+  target_compile_definitions(rdesk PRIVATE RDESK_HAS_HOST=0)
+endif()

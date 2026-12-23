@@ -1,0 +1,432 @@
+#include "viewer/viewer_session.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+
+#include "common/jpeg.h"
+#include "viewer/file_sender.h"
+
+using Clock = std::chrono::steady_clock;
+
+namespace rd {
+
+Uint32 ViewerSession::sdlEventType() {
+  static Uint32 type = SDL_RegisterEvents(1);
+  return type;
+}
+
+void matchRenderScaleToWindow(SDL_Window* w, SDL_Renderer* r) {
+  int ww = 0, wh = 0, pw = 0, ph = 0;
+  SDL_GetWindowSize(w, &ww, &wh);
+  SDL_GetRenderOutputSize(r, &pw, &ph);
+  if (ww > 0 && wh > 0) SDL_SetRenderScale(r, float(pw) / ww, float(ph) / wh);
+}
+
+ViewerSession::ViewerSession(Log log) : log_(std::move(log)) { sdlEventType(); }
+
+ViewerSession::~ViewerSession() {
+  disconnect();
+  if (tex_) SDL_DestroyTexture(tex_);
+}
+
+void ViewerSession::post(Sint32 code) {
+  SDL_Event ev{};
+  ev.type = sdlEventType();
+  ev.user.code = code;
+  SDL_PushEvent(&ev);
+}
+
+std::string ViewerSession::endReason() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return endReason_;
+}
+
+ViewerStats ViewerSession::stats() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return stats_;
+}
+
+std::string ViewerSession::statusLine() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return status_;
+}
+
+void ViewerSession::setViewOnly(bool v) {
+  if (v) releaseInput();
+  viewOnly_ = v;
+}
+
+void ViewerSession::sendFile(const std::string& utf8Path) {
+  if (files_) files_->enqueue(utf8Path);
+}
+
+bool ViewerSession::connect(const ViewerConfig& cfg, std::string& err) {
+  disconnect();
+  cfg_ = cfg;
+  viewOnly_ = cfg.viewOnly;
+  sock_ = std::make_unique<Socket>(Socket::connectTo(cfg.host, cfg.port, err));
+  if (!sock_->valid()) return false;
+
+  chan_ = std::make_unique<SecureChannel>(*sock_);
+  switch (chan_->connectViewer(cfg.password)) {
+    case SecureChannel::Auth::Ok: break;
+    case SecureChannel::Auth::BadPassword: err = "wrong password"; return false;
+    case SecureChannel::Auth::VersionMismatch: err = "the host runs an incompatible rdesk version"; return false;
+    case SecureChannel::Auth::ProtocolError: err = "handshake failed (connection closed?)"; return false;
+  }
+
+  Msg type;
+  std::vector<uint8_t> payload;
+  if (!chan_->recvMessage(type, payload)) { err = "connection closed by host"; return false; }
+  uint32_t w = 0, h = 0, codecId = 0;
+  Reader r(payload);
+  if (type != Msg::Welcome || !r.get(w) || !r.get(h) || !r.get(codecId) ||
+      codecId > static_cast<uint32_t>(Codec::H264)) {
+    err = "unexpected reply from host";
+    return false;
+  }
+  remoteW_ = static_cast<int>(w);
+  remoteH_ = static_cast<int>(h);
+  codec_ = static_cast<Codec>(codecId);
+
+  files_ = std::make_unique<FileSender>(*chan_, [this](const std::string& line) {
+    if (log_) log_(line);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      status_ = line;
+    }
+    post(kStatus);
+  });
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    endReason_.clear();
+    status_.clear();
+    fresh_ = clipFresh_ = false;
+  }
+  closing_ = false;
+  active_ = true;
+  recv_ = std::thread([this] { receiveLoop(); });
+  if (log_) {
+    char line[160];
+    std::snprintf(line, sizeof line, "connected to %s (encrypted): %dx%d, %s", cfg.host.c_str(),
+                  remoteW_, remoteH_, codec_ == Codec::H264 ? "H.264" : "JPEG");
+    log_(line);
+  }
+  return true;
+}
+
+void ViewerSession::disconnect() {
+  closing_ = true;
+  if (sock_) sock_->shutdown();
+  if (recv_.joinable()) recv_.join();
+  files_.reset();  // before the channel it uses
+  chan_.reset();
+  sock_.reset();
+  active_ = false;
+  keysDown_.clear();
+  buttonsDown_ = 0;
+}
+
+void ViewerSession::send(Msg m, const Writer& w) {
+  if (chan_ && active_) chan_->sendMessage(m, w.data());
+}
+
+void ViewerSession::receiveLoop() {
+  JpegDecoder jpeg;
+  H264Decoder h264;
+  std::string err;
+  bool ok = codec_ != Codec::H264 || h264.open(err);
+
+  std::vector<uint8_t> payload, bgra;
+  YuvFrame yuv;
+  Msg type;
+  auto lastKeyRequest = Clock::now() - std::chrono::seconds(1);
+  uint64_t frames = 0, bytes = 0, logFrames = 0, logBytes = 0, keyframes = 0;
+  double decodeMs = 0, logDecodeMs = 0, maxDecodeMs = 0;
+  auto statsStart = Clock::now(), logStart = Clock::now();
+
+  while (ok && chan_->recvMessage(type, payload)) {
+    Reader r(payload);
+    if (type == Msg::FileAck) {
+      uint32_t id = 0;
+      uint64_t written = 0;
+      if (r.get(id) && r.get(written)) files_->onAck(id, written);
+      continue;
+    }
+    if (type == Msg::FileResult) {
+      uint32_t id = 0;
+      uint8_t st = 0;
+      if (r.get(id) && r.get(st) && st <= static_cast<uint8_t>(FileStatus::Failed))
+        files_->onResult(id, static_cast<FileStatus>(st),
+                         std::string(reinterpret_cast<const char*>(r.rest()), r.remaining()));
+      continue;
+    }
+    if (type == Msg::Clipboard) {
+      uint32_t fmt = 0;
+      if (cfg_.clipboard && r.get(fmt) && fmt == static_cast<uint32_t>(ClipFormat::Text) &&
+          r.remaining() <= kMaxClipboardBytes) {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          clipPending_.assign(reinterpret_cast<const char*>(r.rest()), r.remaining());
+          clipFresh_ = true;
+        }
+        post(kClipboard);
+      }
+      continue;
+    }
+    uint32_t w = 0, h = 0;
+    if (!r.get(w) || !r.get(h)) continue;
+
+    auto t0 = Clock::now();
+    bool got = false;
+    if (type == Msg::Video && codec_ == Codec::H264) {
+      uint8_t flags = 0;
+      if (!r.get(flags)) continue;
+      if (flags & 1) ++keyframes;
+      int res = h264.decode(r.rest(), r.remaining(), yuv);
+      if (res < 0 && Clock::now() - lastKeyRequest >= std::chrono::seconds(1)) {
+        chan_->sendMessage(Msg::KeyframeRequest, nullptr, 0);  // resync on the next IDR
+        lastKeyRequest = Clock::now();
+      }
+      got = res > 0;
+    } else if (type == Msg::Frame && codec_ == Codec::Jpeg) {
+      int dw, dh;
+      got = jpeg.decode(r.rest(), r.remaining(), bgra, dw, dh);
+    } else {
+      continue;
+    }
+    double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    ++frames;
+    ++logFrames;
+    bytes += payload.size();
+    logBytes += payload.size();
+    decodeMs += ms;
+    logDecodeMs += ms;
+    maxDecodeMs = std::max(maxDecodeMs, ms);
+
+    if (got) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        isYuv_ = codec_ == Codec::H264;
+        if (isYuv_) {
+          std::swap(yuv_, yuv);
+          frameW_ = yuv_.width;
+          frameH_ = yuv_.height;
+        } else {
+          bgra_.swap(bgra);
+          frameW_ = static_cast<int>(w);
+          frameH_ = static_cast<int>(h);
+        }
+        fresh_ = true;
+      }
+      post(kFrame);
+    }
+
+    auto elapsed = Clock::now() - statsStart;
+    if (elapsed >= std::chrono::seconds(1)) {
+      double secs = std::chrono::duration<double>(elapsed).count();
+      std::lock_guard<std::mutex> lock(mu_);
+      stats_.fps = frames / secs;
+      stats_.mbps = bytes * 8 / secs / 1e6;
+      stats_.decodeMs = frames ? decodeMs / frames : 0;
+      frames = bytes = 0;
+      decodeMs = 0;
+      statsStart = Clock::now();
+    }
+    auto logElapsed = Clock::now() - logStart;
+    if (cfg_.logStats && log_ && logElapsed >= std::chrono::seconds(5)) {
+      double secs = std::chrono::duration<double>(logElapsed).count();
+      char line[160];
+      std::snprintf(line, sizeof line,
+                    "  %.1f fps, %.2f Mbit/s, decode avg %.1f ms / max %.1f ms, %llu keyframes",
+                    logFrames / secs, logBytes * 8 / secs / 1e6,
+                    logFrames ? logDecodeMs / logFrames : 0.0, maxDecodeMs,
+                    static_cast<unsigned long long>(keyframes));
+      log_(line);
+      logFrames = logBytes = keyframes = 0;
+      logDecodeMs = maxDecodeMs = 0;
+      logStart = Clock::now();
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    endReason_ = !ok ? err : closing_ ? "disconnected" : "the host closed the connection";
+  }
+  active_ = false;
+  post(kEnded);
+}
+
+bool ViewerSession::toRemote(float x, float y, uint16_t& nx, uint16_t& ny) const {
+  if (dst_.w <= 1 || dst_.h <= 1) return false;
+  float fx = (x - dst_.x) / dst_.w, fy = (y - dst_.y) / dst_.h;
+  if (fx < 0 || fy < 0 || fx >= 1 || fy >= 1) return false;
+  nx = static_cast<uint16_t>(std::lround(fx * 65535.0f));
+  ny = static_cast<uint16_t>(std::lround(fy * 65535.0f));
+  return true;
+}
+
+void ViewerSession::releaseInput() {
+  for (int sc : keysDown_) {
+    Writer w;
+    w.put(static_cast<uint16_t>(sc)).put<uint8_t>(0);
+    send(Msg::Key, w);
+  }
+  keysDown_.clear();
+  for (uint8_t b = 1; b <= 5; ++b)
+    if (buttonsDown_ & (1u << b)) {
+      Writer w;
+      w.put(b).put<uint8_t>(0);
+      send(Msg::MouseButton, w);
+    }
+  buttonsDown_ = 0;
+}
+
+bool ViewerSession::handleEvent(const SDL_Event& ev, bool pointerAllowed, bool keyboardAllowed) {
+  if (ev.type == sdlEventType()) {
+    if (ev.user.code != kClipboard) return false;  // frames/status/end: for the app
+    std::lock_guard<std::mutex> lock(mu_);
+    if (clipFresh_) {  // host -> local clipboard
+      clipFresh_ = false;
+      clipSynced_ = clipPending_;
+      char* cur = SDL_GetClipboardText();  // skip rewriting identical text
+      if (toLf(cur ? cur : "") != clipPending_) SDL_SetClipboardText(clipPending_.c_str());
+      SDL_free(cur);
+      if (cfg_.logStats && log_) log_("  clipboard <- host (" + std::to_string(clipPending_.size()) + " bytes)");
+    }
+    return true;
+  }
+  if (!active_) return false;
+
+  switch (ev.type) {
+    case SDL_EVENT_DROP_FILE:
+      if (ev.drop.data) sendFile(ev.drop.data);
+      return true;
+    case SDL_EVENT_CLIPBOARD_UPDATE: {  // local clipboard -> host
+      if (!cfg_.clipboard || ev.clipboard.owner || !clipInit_ || !SDL_HasClipboardText()) return false;
+      char* raw = SDL_GetClipboardText();
+      std::string text = toLf(raw ? raw : "");
+      SDL_free(raw);
+      if (!text.empty() && text != clipSynced_ && text.size() <= kMaxClipboardBytes) {
+        clipSynced_ = text;
+        Writer w;
+        w.put(static_cast<uint32_t>(ClipFormat::Text)).bytes(text.data(), text.size());
+        send(Msg::Clipboard, w);
+        if (cfg_.logStats && log_) log_("  clipboard -> host (" + std::to_string(text.size()) + " bytes)");
+      }
+      return false;
+    }
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+      releaseInput();  // no stuck Ctrl/Alt on the host
+      return false;
+    default: break;
+  }
+  if (viewOnly_) return false;
+
+  uint16_t nx, ny;
+  switch (ev.type) {
+    case SDL_EVENT_MOUSE_MOTION:
+      if (!pointerAllowed || !toRemote(ev.motion.x, ev.motion.y, nx, ny)) return false;
+      { Writer w; w.put(nx).put(ny); send(Msg::MouseMove, w); }
+      return true;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+      if (!pointerAllowed || !toRemote(ev.button.x, ev.button.y, nx, ny)) return false;
+      { Writer w; w.put(nx).put(ny); send(Msg::MouseMove, w); }
+      { Writer w; w.put<uint8_t>(ev.button.button).put<uint8_t>(1); send(Msg::MouseButton, w); }
+      buttonsDown_ |= 1u << ev.button.button;
+      return true;
+    case SDL_EVENT_MOUSE_BUTTON_UP:  // always release what we pressed
+      if (!(buttonsDown_ & (1u << ev.button.button))) return false;
+      { Writer w; w.put<uint8_t>(ev.button.button).put<uint8_t>(0); send(Msg::MouseButton, w); }
+      buttonsDown_ &= ~(1u << ev.button.button);
+      return true;
+    case SDL_EVENT_MOUSE_WHEEL: {
+      if (!pointerAllowed || !toRemote(ev.wheel.mouse_x, ev.wheel.mouse_y, nx, ny)) return false;
+      float sign = ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
+      Writer w;
+      w.put(static_cast<int16_t>(std::lround(ev.wheel.x * 120 * sign)))
+          .put(static_cast<int16_t>(std::lround(ev.wheel.y * 120 * sign)));
+      send(Msg::MouseWheel, w);
+      return true;
+    }
+    case SDL_EVENT_KEY_DOWN:
+      if (!keyboardAllowed) return false;
+      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(1); send(Msg::Key, w); }
+      keysDown_.insert(ev.key.scancode);
+      return true;
+    case SDL_EVENT_KEY_UP:
+      if (!keysDown_.erase(ev.key.scancode)) return false;  // release only what we pressed
+      { Writer w; w.put(static_cast<uint16_t>(ev.key.scancode)).put<uint8_t>(0); send(Msg::Key, w); }
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool ViewerSession::update(SDL_Renderer* r) {
+  if (!clipInit_) {  // don't push what was on the clipboard before connecting
+    clipInit_ = true;
+    if (char* cur = SDL_GetClipboardText()) {
+      clipSynced_ = toLf(cur);
+      SDL_free(cur);
+    }
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!fresh_) return false;
+  fresh_ = false;
+  if (!tex_ || texW_ != frameW_ || texH_ != frameH_ || texYuv_ != isYuv_) {
+    if (tex_) SDL_DestroyTexture(tex_);
+    texW_ = frameW_;
+    texH_ = frameH_;
+    texYuv_ = isYuv_;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                          texYuv_ ? SDL_PIXELFORMAT_IYUV : SDL_PIXELFORMAT_ARGB8888);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, texW_);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, texH_);
+    if (texYuv_)  // must match the encoder: BT.709, limited range
+      SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT709_LIMITED);
+    tex_ = SDL_CreateTextureWithProperties(r, props);
+    SDL_DestroyProperties(props);
+  }
+  if (!tex_) return false;
+  if (texYuv_)
+    SDL_UpdateYUVTexture(tex_, nullptr, yuv_.y.data(), yuv_.pitchY, yuv_.u.data(), yuv_.pitchUV,
+                         yuv_.v.data(), yuv_.pitchUV);
+  else
+    SDL_UpdateTexture(tex_, nullptr, bgra_.data(), texW_ * 4);
+  return true;
+}
+
+void ViewerSession::render(SDL_Renderer* r, const SDL_FRect& area) {
+  if (!tex_ || area.w <= 0 || area.h <= 0) { dst_ = SDL_FRect{}; return; }
+  float scale = std::min(area.w / texW_, area.h / texH_);
+  dst_.w = texW_ * scale;
+  dst_.h = texH_ * scale;
+  dst_.x = area.x + (area.w - dst_.w) / 2;
+  dst_.y = area.y + (area.h - dst_.h) / 2;
+  SDL_RenderTexture(r, tex_, nullptr, &dst_);
+}
+
+bool ViewerSession::saveSnapshot(const std::string& path) {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<uint8_t> bgra;
+  if (isYuv_) {
+    if (!yuvToBgra(yuv_, bgra)) return false;
+  } else {
+    bgra = bgra_;
+  }
+  if (bgra.empty()) return false;
+  JpegEncoder enc(92);
+  if (!enc.encode(bgra.data(), frameW_, frameH_, frameW_ * 4)) return false;
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  std::fwrite(enc.data(), 1, enc.size(), f);
+  std::fclose(f);
+  return true;
+}
+
+}  // namespace rd

@@ -241,7 +241,7 @@ bool ScreenCapture::checkAccess(std::string& err) {
   err = "Screen Recording permission is missing, so this screen can't be shared.\n"
         "  1. Open System Settings > Privacy & Security > Screen & System Audio Recording.\n"
         "  2. Turn it on for " + permissionApp() + ".\n"
-        "  3. Quit and reopen that app, then start rdesk-host again.";
+        "  3. Quit and reopen that app, then start sharing again.";
   return false;
 }
 

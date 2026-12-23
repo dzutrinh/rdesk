@@ -9,6 +9,9 @@ dropped on the viewer window are sent to the host.
 The viewer (SDL3) displays the stream and sends mouse/keyboard input back, which the host
 injects with `SendInput` or Quartz events.
 
+Three programs are built: **`rdesk`**, the GUI app (Dear ImGui) that does both jobs in one
+window, plus the command-line `rdesk-host` and `rdesk-viewer`, handy for scripts and tests.
+
 ## Security
 
 Connections use a password-authenticated key exchange, **SPAKE2** over ristretto255
@@ -48,6 +51,23 @@ cmake --build build
 
 ## Run
 
+### GUI: `rdesk`
+
+One window with two panels:
+
+- **Allow remote control of this computer:** choose a password (a random one is suggested),
+  what the other side may do (control, clipboard, files), then *Start sharing*. It shows the
+  address and password to give out, who is connected, live stats, a *Disconnect them* button,
+  and where received files go (`rdesk` in your Downloads folder, with an *Open* button).
+- **Control a remote computer:** address (`192.168.1.20` or `host:port`), password, *Connect*.
+  The remote screen then fills the window under a toolbar: *Disconnect*, *View only*,
+  *Send files...*, *Full screen*, and live fps/bitrate. Dropping files on the window sends them.
+
+Recent addresses and options are kept in `%APPDATA%\rdesk\rdesk\settings.ini`
+(`~/Library/Application Support/rdesk/rdesk` on macOS). Passwords are never saved.
+
+### Command line
+
 On the machine to be controlled:
 
 ```
@@ -65,12 +85,13 @@ about 9 Mbit/s for 2560×1600 at 30 fps. If no H.264 encoder works, it falls bac
 If `--password` is omitted a random 8-character one is printed. Windows Firewall asks
 once whether to allow `rdesk-host` on the network; allow **private** networks only.
 
-On macOS, the app you start `rdesk-host` from (for example Terminal) needs two permissions
-under System Settings > Privacy & Security: **Screen & System Audio Recording**, and
-**Accessibility** for remote input (not needed with `--view-only`). macOS asks on the first
-run. Turn them on, quit and reopen that app, then start `rdesk-host` again. A terminal built
-into another app, such as an editor, needs them for that app, not for Terminal. macOS may
-also ask whether that app may open your Downloads folder, where received files are saved.
+To share a Mac's screen, with `rdesk` or `rdesk-host`, the app you start it from (for example
+Terminal) needs two permissions under System Settings > Privacy & Security: **Screen & System
+Audio Recording**, and **Accessibility** for remote input (not needed when sharing view-only).
+macOS asks the first time. Turn them on, quit and reopen that app, then share again. A
+terminal built into another app, such as an editor, needs them for that app, not for Terminal.
+macOS may also ask whether that app may open your Downloads folder, where received files are
+saved.
 
 On the controlling machine:
 
@@ -119,7 +140,11 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/host/file_receiver.*` | Receives dropped files (portable) |
 | `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
 | `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
-| `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
+| `src/host/host_server.*` | Host session (accept, auth, stream, input, clipboard, files) as a class |
+| `src/host/main.cpp` | `rdesk-host` CLI on top of `HostServer` |
+| `src/viewer/viewer_session.*` | Viewer session (connect, decode, render, input) as a class |
+| `src/viewer/main.cpp` | `rdesk-viewer` CLI on top of `ViewerSession` |
+| `src/app/main.cpp` | `rdesk` GUI app (Dear ImGui, fetched by CMake) |
 
 Keys travel as USB HID usage codes; each host maps them to its own key codes.
 
@@ -140,4 +165,5 @@ Keys travel as USB HID usage codes; each host maps them to its own key codes.
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
 6. ~~Clipboard text sync~~
 7. ~~File transfer, viewer → host (drag and drop)~~
-8. Folders and host → viewer files, multi-monitor, Windows service, GUI front-end
+8. ~~GUI front-end (Dear ImGui)~~
+9. Folders and host → viewer files, multi-monitor, Windows service
