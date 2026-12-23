@@ -29,6 +29,7 @@ struct Options {
   uint16_t port = kDefaultPort;
   std::string password;
   bool viewOnly = false;
+  bool clipboard = true;  // sync clipboard text with the host
   bool stats = false;    // print fps / bitrate / decode time every 5 s
   int seconds = 0;       // quit after N seconds (0 = run until closed)
   std::string savePath;  // on exit, save the last picture as JPEG
@@ -36,7 +37,7 @@ struct Options {
 
 void usage() {
   std::printf(
-      "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--stats]\n"
+      "usage: rdesk-viewer <host> --password P [--port N] [--view-only] [--no-clipboard] [--stats]\n"
       "                    [--seconds N] [--save last.jpg]\n"
       "  --seconds N    quit after N seconds; with --save, handy for tests\n"
       "  --save FILE    on exit, write the last picture shown to FILE as JPEG\n");
@@ -50,6 +51,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     if (a == "--port" && (v = next())) o.port = static_cast<uint16_t>(std::atoi(v));
     else if (a == "--password" && (v = next())) o.password = v;
     else if (a == "--view-only") o.viewOnly = true;
+    else if (a == "--no-clipboard") o.clipboard = false;
     else if (a == "--stats") o.stats = true;
     else if (a == "--seconds" && (v = next())) o.seconds = std::atoi(v);
     else if (a == "--save" && (v = next())) o.savePath = v;
@@ -71,9 +73,18 @@ struct SharedFrame {
 };
 
 Uint32 gFrameEvent = 0;
+Uint32 gClipboardEvent = 0;
 
-void receiveLoop(SecureChannel& s, Codec codec, SharedFrame& shared, std::atomic<bool>& running,
-                 const Options& opt) {
+// Clipboard text from the host, waiting for the UI thread (SDL's clipboard
+// functions belong on the main thread).
+struct PendingClipboard {
+  std::mutex mu;
+  std::string text;
+  bool fresh = false;
+};
+
+void receiveLoop(SecureChannel& s, Codec codec, SharedFrame& shared, PendingClipboard& clip,
+                 std::atomic<bool>& running, const Options& opt) {
   JpegDecoder jpeg;
   H264Decoder h264;
   std::string err;
@@ -92,6 +103,21 @@ void receiveLoop(SecureChannel& s, Codec codec, SharedFrame& shared, std::atomic
 
   while (running && s.recvMessage(type, payload)) {
     Reader r(payload);
+    if (type == Msg::Clipboard) {
+      uint32_t fmt = 0;
+      if (opt.clipboard && r.get(fmt) && fmt == static_cast<uint32_t>(ClipFormat::Text) &&
+          r.remaining() <= kMaxClipboardBytes) {
+        {
+          std::lock_guard<std::mutex> lock(clip.mu);
+          clip.text.assign(reinterpret_cast<const char*>(r.rest()), r.remaining());
+          clip.fresh = true;
+        }
+        SDL_Event ev{};
+        ev.type = gClipboardEvent;
+        SDL_PushEvent(&ev);
+      }
+      continue;
+    }
     uint32_t w = 0, h = 0;
     if (!r.get(w) || !r.get(h)) continue;
 
@@ -238,7 +264,8 @@ int main(int argc, char** argv) {
               codec == Codec::H264 ? "H.264" : "JPEG");
 
   if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
-  gFrameEvent = SDL_RegisterEvents(1);
+  gFrameEvent = SDL_RegisterEvents(2);
+  gClipboardEvent = gFrameEvent + 1;
 
   // Initial window: remote size, scaled down to fit 85% of the usable desktop.
   int winW = static_cast<int>(remoteW), winH = static_cast<int>(remoteH);
@@ -258,8 +285,15 @@ int main(int argc, char** argv) {
   bool texYuv = false;
 
   SharedFrame shared;
+  PendingClipboard clip;
+  std::string clipSynced;  // text both sides have; never echoed back
+  if (char* cur = SDL_GetClipboardText()) {  // don't push what was there before connecting
+    clipSynced = toLf(cur);
+    SDL_free(cur);
+  }
   std::atomic<bool> running{true};
-  std::thread net(receiveLoop, std::ref(s), codec, std::ref(shared), std::ref(running), std::cref(opt));
+  std::thread net(receiveLoop, std::ref(s), codec, std::ref(shared), std::ref(clip), std::ref(running),
+                  std::cref(opt));
 
   auto sendInput = [&](Msg m, const Writer& w) {
     if (!opt.viewOnly && texW > 0) s.sendMessage(m, w.data());
@@ -273,6 +307,33 @@ int main(int argc, char** argv) {
       do {
         if (ev.type == SDL_EVENT_QUIT) { running = false; break; }
         if (ev.type == gFrameEvent) continue;
+        if (ev.type == gClipboardEvent) {  // host -> local clipboard
+          std::lock_guard<std::mutex> lock(clip.mu);
+          if (clip.fresh) {
+            clip.fresh = false;
+            clipSynced = clip.text;
+            char* cur = SDL_GetClipboardText();  // skip rewriting identical text
+            if (toLf(cur ? cur : "") != clip.text) SDL_SetClipboardText(clip.text.c_str());
+            SDL_free(cur);
+            if (opt.stats) std::printf("  clipboard <- host (%zu bytes)\n", clip.text.size());
+          }
+          continue;
+        }
+        if (ev.type == SDL_EVENT_CLIPBOARD_UPDATE) {  // local clipboard -> host
+          if (opt.clipboard && !ev.clipboard.owner && SDL_HasClipboardText()) {
+            char* raw = SDL_GetClipboardText();
+            std::string text = toLf(raw ? raw : "");
+            SDL_free(raw);
+            if (!text.empty() && text != clipSynced && text.size() <= kMaxClipboardBytes) {
+              clipSynced = text;
+              Writer cw;
+              cw.put(static_cast<uint32_t>(ClipFormat::Text)).bytes(text.data(), text.size());
+              s.sendMessage(Msg::Clipboard, cw.data());
+              if (opt.stats) std::printf("  clipboard -> host (%zu bytes)\n", text.size());
+            }
+          }
+          continue;
+        }
         if (ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) redraw = true;
         SDL_ConvertEventToRenderCoordinates(renderer, &ev);  // window -> remote pixels
         switch (ev.type) {

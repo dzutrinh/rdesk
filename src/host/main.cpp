@@ -14,6 +14,7 @@
 #include "common/secure.h"
 #include "common/video.h"
 #include "host/capture.h"
+#include "host/clipboard.h"
 #include "host/input.h"
 
 using namespace rd;
@@ -30,11 +31,12 @@ struct Options {
   int bitrateKbps = 0;    // H.264; 0 = automatic
   std::string encoder;    // H.264; empty = best available
   bool viewOnly = false;  // ignore remote input
+  bool clipboard = true;  // sync clipboard text with the viewer
 };
 
 void usage() {
   std::printf(
-      "usage: rdesk-host [--port N] [--password P] [--fps N] [--view-only]\n"
+      "usage: rdesk-host [--port N] [--password P] [--fps N] [--view-only] [--no-clipboard]\n"
       "                  [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 1-100]\n"
       "  If --password is omitted, a random 8-character one is generated and printed.\n"
       "  --encoder forces an FFmpeg H.264 encoder (h264_nvenc, h264_qsv, h264_amf,\n"
@@ -52,6 +54,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
     else if (a == "--fps" && (v = next())) o.fps = std::atoi(v);
     else if (a == "--quality" && (v = next())) o.quality = std::atoi(v);
     else if (a == "--view-only") o.viewOnly = true;
+    else if (a == "--no-clipboard") o.clipboard = false;
     else if (a == "--bitrate" && (v = next())) o.bitrateKbps = std::atoi(v);
     else if (a == "--encoder" && (v = next())) o.encoder = v;
     else if (a == "--codec" && (v = next()) && (std::string(v) == "h264" || std::string(v) == "jpeg"))
@@ -77,7 +80,7 @@ std::string randomPassword() {
 int gFailures = 0;
 
 void inputLoop(SecureChannel& s, std::atomic<bool>& running, std::atomic<bool>& wantKey,
-               bool viewOnly) {
+               Clipboard* clipboard, bool viewOnly) {
   Msg type;
   std::vector<uint8_t> p;
   while (running && s.recvMessage(type, p)) {
@@ -85,6 +88,15 @@ void inputLoop(SecureChannel& s, std::atomic<bool>& running, std::atomic<bool>& 
     if (viewOnly) continue;
     Reader r(p);
     switch (type) {
+      case Msg::Clipboard: {
+        uint32_t fmt;
+        if (clipboard && r.get(fmt) && fmt == static_cast<uint32_t>(ClipFormat::Text) &&
+            r.remaining() <= kMaxClipboardBytes) {
+          clipboard->setText(std::string(reinterpret_cast<const char*>(r.rest()), r.remaining()));
+          std::printf("  clipboard <- viewer (%zu bytes)\n", r.remaining());
+        }
+        break;
+      }
       case Msg::MouseMove: {
         uint16_t x, y;
         if (r.get(x) && r.get(y)) input::mouseMove(x, y);
@@ -183,7 +195,26 @@ void serveViewer(Socket& sock, const Options& opt, const PasswordSecret& secret)
   else
     std::printf("JPEG quality %d\n", opt.quality);
 
-  std::thread inputThread(inputLoop, std::ref(s), std::ref(running), std::ref(wantKey), opt.viewOnly);
+  // Clipboard: host -> viewer always (unless disabled); viewer -> host only
+  // when remote input is allowed.
+  std::unique_ptr<Clipboard> clipboard;
+  if (opt.clipboard) {
+    clipboard = Clipboard::create();
+    bool ok = clipboard->start([&s](const std::string& text) {
+      if (text.size() > kMaxClipboardBytes) return;
+      Writer cw;
+      cw.put(static_cast<uint32_t>(ClipFormat::Text)).bytes(text.data(), text.size());
+      s.sendMessage(Msg::Clipboard, cw.data());
+      std::printf("  clipboard -> viewer (%zu bytes)\n", text.size());
+    });
+    if (!ok) {
+      std::printf("clipboard sync unavailable\n");
+      clipboard.reset();
+    }
+  }
+
+  std::thread inputThread(inputLoop, std::ref(s), std::ref(running), std::ref(wantKey),
+                          clipboard.get(), opt.viewOnly);
 
   // After the screen stops changing, H.264 re-encodes the last image a few
   // times so a blurry frame from a big change sharpens up.

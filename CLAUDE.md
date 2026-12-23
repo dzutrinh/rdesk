@@ -7,9 +7,10 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
   host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
-  video as H.264 through FFmpeg (JPEG fallback).
+  video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways.
   Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
-  nvenc/qsv/mf/libx264 streams and decodes correctly.
+  nvenc/qsv/mf/libx264 streams and decodes correctly; clipboard both directions, no echo
+  loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified).
 - **Not yet tested:** remote mouse/keyboard control between two machines.
 - **Not tested:** the keyframe-request recovery path (decode error → `KeyframeRequest`).
 - **Next task: the macOS host** (see below). The viewer should already build on macOS unchanged.
@@ -28,6 +29,8 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/capture_win.cpp` | Windows | DXGI Desktop Duplication |
 | `src/host/input.h` | yes | `rd::input::mouseMove/mouseButton/mouseWheel/key` |
 | `src/host/input_win.cpp` | Windows | `SendInput`, HID usage → set-1 scan code table |
+| `src/host/clipboard.h` | yes | `Clipboard`: `start(onChange)`, `setText()` |
+| `src/host/clipboard_win.cpp` | Windows | Message-only window + `AddClipboardFormatListener` |
 | `src/host/main.cpp` | **mostly** | Host loop. Includes `<windows.h>` and calls `SetProcessDpiAwarenessContext` — guard these |
 | `src/viewer/main.cpp` | yes | SDL3 window, sends input |
 
@@ -75,6 +78,9 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
    `SCStreamConfiguration` (BGRA, physical size, `minimumFrameInterval`, `showsCursor = NO`
    to match Windows) → `SCStream` with an `SCStreamOutput` delegate.
 2. `src/host/input_mac.mm`: `CGEventPost(kCGHIDEventTap, ...)`.
+2b. `src/host/clipboard_mac.mm`: NSPasteboard has no change notification, so poll
+   `changeCount` (~250 ms) on a background thread; read/write `NSPasteboardTypeString`.
+   Keep the Windows rules (see below).
 3. `host/main.cpp`: guard Windows-only bits with `#ifdef _WIN32`.
 4. CMake: `if(APPLE)` host target with frameworks ScreenCaptureKit, CoreGraphics,
    CoreMedia, CoreVideo, Foundation, ApplicationServices; ARC (`-fobjc-arc`).
@@ -94,6 +100,10 @@ there (enable `OBJCXX`, add the `.mm` files, link the frameworks).
 - Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
   fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
   switch codecs for comparison.
+- Clipboard rules (both platforms, both ends): wire text is UTF-8 with `\n` line endings
+  (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
+  loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before
+  reading (apps still writing it fail otherwise); don't send what was there before connecting.
 - Colors: the encoder converts BGRA → YUV as BT.709 limited range and the viewer's SDL
   texture is created with `SDL_COLORSPACE_BT709_LIMITED`. Keep both sides in sync.
 - Don't weaken the handshake (e.g. sending the password, skipping confirmation MACs).

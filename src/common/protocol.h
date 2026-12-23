@@ -36,7 +36,30 @@ enum class Msg : uint32_t {
   MouseWheel  = 22,  // viewer->host: i16 dx, i16 dy (120 = one notch)
   Key         = 23,  // viewer->host: u16 USB HID usage, u8 down
   KeyframeRequest = 24,  // viewer->host: empty; viewer lost sync, send an IDR
+
+  Clipboard   = 30,  // both ways: u32 ClipFormat, data. Text is UTF-8 with
+                     // "\n" line endings; each side converts to its OS form.
 };
+
+enum class ClipFormat : uint32_t {
+  Text = 1,
+};
+constexpr size_t kMaxClipboardBytes = 8u << 20;  // larger clipboards aren't synced
+
+// "\r\n" and lone "\r" -> "\n" (wire form of clipboard text).
+inline std::string toLf(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\r') {
+      out += '\n';
+      if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
 
 enum class Codec : uint32_t {
   Jpeg = 0,  // Msg::Frame

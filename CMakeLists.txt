@@ -38,6 +38,7 @@ if(WIN32)
     src/host/main.cpp
     src/host/capture_win.cpp
     src/host/input_win.cpp
+    src/host/clipboard_win.cpp
   )
   target_link_libraries(rdesk-host PRIVATE rdesk_common d3d11 dxgi)
 elseif(APPLE)

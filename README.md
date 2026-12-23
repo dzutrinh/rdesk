@@ -4,7 +4,7 @@ A cross-platform remote-desktop tool (Windows first, macOS next).
 
 **Current state:** LAN-only, encrypted. The host captures the primary screen with DXGI
 Desktop Duplication, encodes it as H.264 (FFmpeg, hardware encoder when available),
-and streams it over TCP.
+and streams it over TCP. Clipboard text syncs both ways.
 The viewer (SDL3) displays them and sends mouse/keyboard input back, which the host
 injects with `SendInput`.
 
@@ -43,7 +43,7 @@ libsodium and FFmpeg DLLs). On macOS:
 On the machine to be controlled:
 
 ```
-rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only]
+rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only] [--no-clipboard]
            [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 70]
 ```
 
@@ -59,11 +59,16 @@ once whether to allow `rdesk-host` on the network; allow **private** networks on
 On the controlling machine:
 
 ```
-rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--stats]
+rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
              [--seconds N] [--save last.jpg]
 ```
 
-`--stats` prints fps, bitrate and decode time every 5 s. `--seconds N` quits after N
+**Clipboard:** copied text (UTF-8, up to 8 MiB) syncs in both directions while connected;
+what was on either clipboard before connecting isn't sent. `--no-clipboard` on either side
+turns it off. Host `--view-only` ignores the viewer's mouse, keyboard *and* clipboard; viewer
+`--view-only` only stops sending mouse and keyboard.
+
+`--stats` prints fps, bitrate and decode time every 5 s (and clipboard transfers). `--seconds N` quits after N
 seconds and `--save` writes the last picture shown as a JPEG on exit (handy for tests).
 
 ### Measured on one laptop (RTX 5070 + Intel iGPU, 2560×1600, constantly changing screen)
@@ -86,6 +91,7 @@ seconds and `--save` writes the last picture shown as a JPEG on exit (handy for 
 | `src/common/video.*` | H.264 encoder (auto-picks hardware) + decoder, via FFmpeg |
 | `src/host/capture.h`, `capture_win.cpp` | Screen capture interface + DXGI impl |
 | `src/host/input.h`, `input_win.cpp` | Input injection interface + SendInput impl |
+| `src/host/clipboard.h`, `clipboard_win.cpp` | Clipboard interface + Windows listener impl |
 | `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
 
 Keys travel as USB HID usage codes, so a macOS host only needs its own HID→keycode
@@ -107,4 +113,5 @@ table. The macOS port adds `capture_mac.mm` (ScreenCaptureKit) and `input_mac.mm
 3. ~~H.264 via FFmpeg (NVENC / QSV / AMF / Media Foundation / VideoToolbox / x264)~~
 4. macOS host (ScreenCaptureKit, CGEvent, permissions)
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
-6. Clipboard, file transfer, multi-monitor, Windows service
+6. ~~Clipboard text sync~~
+7. File transfer, multi-monitor, Windows service, GUI front-end
