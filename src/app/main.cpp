@@ -124,7 +124,7 @@ bool parseAddress(const std::string& in, std::string& host, uint16_t& port) {
 void openFolder(const std::string& utf8Path) {
   std::error_code ec;
   std::filesystem::create_directories(pathFromUtf8(utf8Path), ec);
-  std::string url = "file:///" + utf8Path;
+  std::string url = (utf8Path.starts_with('/') ? "file://" : "file:///") + utf8Path;  // C:\... or /...
   for (char& c : url)
     if (c == '\\') c = '/';
   SDL_OpenURL(url.c_str());

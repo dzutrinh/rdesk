@@ -88,6 +88,7 @@ macOS (Apple Clang, not GCC — ScreenCaptureKit needs Clang's blocks/ARC):
 brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja && cmake --build build
 ```
+Dear ImGui is fetched with git at configure time (network needed once).
 
 ## Contracts every host must keep (the viewer depends on them)
 
@@ -113,6 +114,13 @@ cmake -S . -B build -G Ninja && cmake --build build
   captured image, `visible`, and the shape as straight-alpha BGRA (≤ 256 px, `CursorShape`) in
   captured pixels (Retina: 2 per point), each with a serial that changes when that part changes.
   The host sends `CursorPos` / `CursorShape` when a serial changes.
+- **Clipboard text** (`clipboard.h`): `start(onChange)` calls back with UTF-8 text (convert
+  `\r\n`/`\r` with `toLf()`), `setText()` writes it; both follow the clipboard rules in
+  Conventions. The host already wires it up in `host_server.cpp`.
+- **Files on the clipboard** (`clipfiles.h`, used by host *and* viewer): `onCopy(paths)` when
+  files are copied locally (absolute paths; `ClipTransfer` walks folders), `offer(listId,
+  entries)` to make the peer's files pasteable, `open` to pull one. Data moves only on paste
+  on Windows; "macOS: what is left" says how a Mac could do it.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
   arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
   re-encodes the last image a few times while the screen is idle, to sharpen it).
@@ -154,13 +162,37 @@ cmake -S . -B build -G Ninja && cmake --build build
   viewer without a window and without the real clipboard. Pass `--files-dir`. Run such captures
   one at a time: of two that start together, macOS refuses both ("declined TCCs", -3801).
 
-## Next: tests that need a second machine
+## macOS: what is left
 
-1. Rebuild on Windows, then Windows viewer → Mac host and Mac viewer → Windows host over the
-   LAN: typing, shortcuts, drags, double clicks, scrolling (1 line per notch on the Mac may turn
-   out too slow), clipboard both ways, a dropped file.
-2. On the Mac host while connected: change the resolution, let the display sleep, and stop the
-   sharing from the menu bar (the viewer should be disconnected).
+The first plan (viewer and GUI, then the host) is done, except for this:
+
+1. **Cmd vs Ctrl:** keys travel as HID usages, so Cmd+C on a Mac viewer arrives on Windows as
+   Win+C, and a Windows viewer needs the Windows key for the Mac's Cmd+C. Decide (ask the user)
+   whether the viewer should map Cmd↔Ctrl when the two sides differ; that needs the host's OS in
+   `Welcome` (protocol bump) or a viewer option.
+2. **Files on the clipboard:** `src/common/clipfiles_mac.mm`, for the host *and* the viewer.
+   Detect copies by polling `changeCount` for `NSPasteboardTypeFileURL` items → `onCopy(paths)`.
+   Finder has no lazy "virtual file" paste (file promises exist only for drag and drop), so
+   `offer()` must download first: pull the list with `open` into a per-list temp folder (e.g.
+   `~/Library/Caches/rdesk/clip/<listId>/`), then write those file URLs to the pasteboard and
+   record its `changeCount` (no echo). Ask the user for a size limit (e.g. automatic up to
+   ~200 MB, otherwise skip with a log line) so copying a huge folder on Windows doesn't silently
+   download it. Delete the temp folder on disconnect / next list. Keep the teardown order:
+   `ClipTransfer::close()` first, so a running download fails fast. The pasteboard rule above
+   (one thread; in the GUI the main one, never waited for) applies here too. In CMake, use it
+   instead of `clipfiles_none.cpp` in `rdesk_common` and link AppKit there; the feature bit and
+   the GUI's wording follow `ClipFiles::create()` by themselves.
+3. **App bundle for the GUI:** started from Terminal, `rdesk` uses Terminal's permissions. To
+   have its own it needs `MACOSX_BUNDLE`, an `Info.plist` with a fixed bundle id, and a stable
+   signing identity: macOS ties the grant to the code signature, so ad-hoc re-signed rebuilds
+   can lose it and must be re-approved.
+4. **Tests between two machines,** in both directions, after a rebuild on Windows: real mouse and
+   keyboard (drags, double clicks, shortcuts, non-US keys; scrolling 1 line per notch on the Mac
+   may turn out too slow), clipboard with Vietnamese and multi-line text, dropped files and
+   *Send files...*, remote cursor shapes. They are also the first real test of everything marked
+   "one PC" in Status.
+5. **On the Mac host while connected:** change the resolution, let the display sleep, and stop
+   the sharing from the menu bar (the viewer should be disconnected).
 
 ## Conventions
 
