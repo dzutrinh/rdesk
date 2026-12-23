@@ -3,9 +3,11 @@
 A cross-platform remote-desktop tool for Windows and macOS.
 
 **Current state:** LAN-only, encrypted. The host captures the primary screen (DXGI Desktop
-Duplication on Windows, ScreenCaptureKit on macOS), encodes JPEG frames (libjpeg-turbo),
-and streams them over TCP. The viewer (SDL3) displays them and sends mouse/keyboard input
-back, which the host injects with `SendInput` or Quartz events.
+Duplication on Windows, ScreenCaptureKit on macOS), encodes it as H.264 (FFmpeg, hardware
+encoder when available), and streams it over TCP. Clipboard text syncs both ways, and files
+dropped on the viewer window are sent to the host.
+The viewer (SDL3) displays the stream and sends mouse/keyboard input back, which the host
+injects with `SendInput` or Quartz events.
 
 ## Security
 
@@ -28,18 +30,18 @@ Generated passwords are 8 characters (about 40 bits). Code: `src/common/secure.*
 ```sh
 pacman -S --needed mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja \
                    mingw-w64-x86_64-sdl3 mingw-w64-x86_64-libjpeg-turbo \
-                   mingw-w64-x86_64-libsodium
+                   mingw-w64-x86_64-libsodium mingw-w64-x86_64-ffmpeg
 cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg and
-libsodium DLLs).
+The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg,
+libsodium and FFmpeg DLLs).
 
 ## Build (macOS 12.3 or later, Apple Clang)
 
 ```sh
-brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja
 cmake --build build
 ```
@@ -49,8 +51,16 @@ cmake --build build
 On the machine to be controlled:
 
 ```
-rdesk-host [--password P] [--port 47800] [--fps 30] [--quality 70] [--view-only]
+rdesk-host [--password P] [--port 47800] [--fps 30] [--view-only] [--no-clipboard]
+           [--no-files] [--files-dir DIR]
+           [--codec h264|jpeg] [--bitrate KBPS] [--encoder NAME] [--quality 70]
 ```
+
+The host uses the first H.264 encoder that works: `h264_nvenc` (NVIDIA), `h264_qsv`
+(Intel), `h264_amf` (AMD), `h264_mf` (Media Foundation), then `libx264` (CPU). On macOS:
+`h264_videotoolbox`, then `libx264`. `--encoder` forces one; `--bitrate` defaults to
+about 9 Mbit/s for 2560×1600 at 30 fps. If no H.264 encoder works, it falls back to JPEG
+(`--quality` applies to JPEG only).
 
 If `--password` is omitted a random 8-character one is printed. Windows Firewall asks
 once whether to allow `rdesk-host` on the network; allow **private** networks only.
@@ -59,15 +69,39 @@ On macOS, the app you start `rdesk-host` from (for example Terminal) needs two p
 under System Settings > Privacy & Security: **Screen & System Audio Recording**, and
 **Accessibility** for remote input (not needed with `--view-only`). macOS asks on the first
 run. Turn them on, quit and reopen that app, then start `rdesk-host` again. A terminal built
-into another app, such as an editor, needs them for that app, not for Terminal.
+into another app, such as an editor, needs them for that app, not for Terminal. macOS may
+also ask whether that app may open your Downloads folder, where received files are saved.
 
 On the controlling machine:
 
 ```
-rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--save first.jpg]
+rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--no-clipboard] [--stats]
+             [--seconds N] [--save last.jpg] [--send FILE]...
 ```
 
-`--save` writes the first received frame to a file and exits (handy for testing).
+**Clipboard:** copied text (UTF-8, up to 8 MiB) syncs in both directions while connected;
+what was on either clipboard before connecting isn't sent. `--no-clipboard` on either side
+turns it off. Host `--view-only` ignores the viewer's mouse, keyboard *and* clipboard; viewer
+`--view-only` only stops sending mouse and keyboard.
+
+**Files:** drop files on the viewer window (or pass `--send FILE`, repeatable) and they're
+sent, encrypted, to the host's `Downloads/rdesk` folder (`--files-dir` changes it). Progress
+and the result show in the window title. Names are sanitized and never overwrite an existing
+file (`report (1).pdf`); half-received files are deleted if the connection drops. Host
+`--no-files` or `--view-only` refuses them. Folders and host → viewer transfers aren't
+supported yet.
+
+`--stats` prints fps, bitrate and decode time every 5 s (and clipboard transfers). `--seconds N` quits after N
+seconds and `--save` writes the last picture shown as a JPEG on exit (handy for tests).
+
+### Measured on one laptop (RTX 5070 + Intel iGPU, 2560×1600, constantly changing screen)
+
+| Codec | Bandwidth | Viewer decode |
+|---|---|---|
+| H.264 `h264_nvenc` | ~5 Mbit/s | 3–6 ms |
+| H.264 `h264_qsv` | ~5 Mbit/s | ~7 ms |
+| H.264 `libx264` | ~2 Mbit/s | ~1.5 ms |
+| JPEG q70 | ~42 Mbit/s | ~7 ms |
 
 ## Layout
 
@@ -77,9 +111,14 @@ rdesk-viewer <host-ip> --password P [--port 47800] [--view-only] [--save first.j
 | `src/common/net.*` | Portable TCP sockets (Winsock / BSD) |
 | `src/common/jpeg.*` | JPEG codec (temporary) |
 | `src/common/secure.*` | SPAKE2 handshake + encrypted channel |
+| `src/common/video.*` | H.264 encoder (auto-picks hardware) + decoder, via FFmpeg |
 | `src/host/capture.h`, `capture_win.cpp`, `capture_mac.mm` | Screen capture interface, DXGI and ScreenCaptureKit |
 | `src/host/input.h`, `input_win.cpp`, `input_mac.mm` | Input injection interface, SendInput and CGEvent |
+| `src/host/clipboard.h`, `clipboard_win.cpp`, `clipboard_mac.mm` | Clipboard interface, Windows listener and NSPasteboard polling |
 | `src/host/permission_mac.h` | Names the app that needs the macOS permissions |
+| `src/host/file_receiver.*` | Receives dropped files (portable) |
+| `src/viewer/file_sender.*` | Sends dropped files with flow control (portable) |
+| `tests/sanitize_test.cpp` | File-name sanitizer tests (`ctest --test-dir build`) |
 | `src/viewer/main.cpp` | SDL3 viewer (portable as-is) |
 
 Keys travel as USB HID usage codes; each host maps them to its own key codes.
@@ -87,7 +126,7 @@ Keys travel as USB HID usage codes; each host maps them to its own key codes.
 ## Known limitations
 
 - Primary monitor only; no remote cursor shape (your local cursor is shown).
-- JPEG at full resolution is bandwidth-heavy (several MB/s at 30 fps).
+- H.264 decoding is in software (fine up to ~4K); no hardware decode yet.
 - No NAT traversal: host must be reachable directly by IP.
 - Windows: UAC prompts and the lock screen aren't capturable (needs a SYSTEM service).
 - System shortcuts (Alt+Tab, Win key) are handled by the viewer's OS.
@@ -96,7 +135,9 @@ Keys travel as USB HID usage codes; each host maps them to its own key codes.
 
 1. ~~LAN prototype: capture, JPEG, TCP, input~~
 2. ~~Encryption and password authentication (SPAKE2 + XChaCha20-Poly1305)~~
-3. H.264 via Media Foundation / VideoToolbox; dirty-rect updates
+3. ~~H.264 via FFmpeg (NVENC / QSV / AMF / Media Foundation / VideoToolbox / x264)~~
 4. ~~macOS host (ScreenCaptureKit, CGEvent, permissions)~~
 5. Rendezvous server + NAT traversal (ICE/STUN/TURN)
-6. Clipboard, file transfer, multi-monitor, Windows service
+6. ~~Clipboard text sync~~
+7. ~~File transfer, viewer → host (drag and drop)~~
+8. Folders and host → viewer files, multi-monitor, Windows service, GUI front-end

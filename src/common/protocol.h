@@ -13,7 +13,7 @@ namespace rd {
 
 constexpr uint16_t kDefaultPort     = 47800;
 constexpr uint32_t kMagic           = 0x4B534452;  // "RDSK"
-constexpr uint32_t kProtocolVersion = 2;  // 2: SPAKE2 + encryption
+constexpr uint32_t kProtocolVersion = 4;  // 2: SPAKE2 + encryption, 3: H.264, 4: files
 constexpr uint32_t kMaxPayload      = 64u << 20;   // 64 MiB sanity limit
 
 enum class Msg : uint32_t {
@@ -25,14 +25,61 @@ enum class Msg : uint32_t {
   Confirm     = 6,   // host->viewer: confirmation, stream header
 
   // Encrypted
-  Welcome     = 2,   // host->viewer: u32 width, u32 height
+  Welcome     = 2,   // host->viewer: u32 width, u32 height, u32 Codec
 
   Frame       = 10,  // host->viewer: u32 width, u32 height, JPEG bytes
+  Video       = 11,  // host->viewer: u32 width, u32 height, u8 flags (1 = IDR),
+                     //               H.264 Annex-B bytes (SPS/PPS precede each IDR)
 
   MouseMove   = 20,  // viewer->host: u16 x, u16 y (normalized 0..65535)
   MouseButton = 21,  // viewer->host: u8 button (1=L 2=M 3=R 4=X1 5=X2), u8 down
   MouseWheel  = 22,  // viewer->host: i16 dx, i16 dy (120 = one notch)
   Key         = 23,  // viewer->host: u16 USB HID usage, u8 down
+  KeyframeRequest = 24,  // viewer->host: empty; viewer lost sync, send an IDR
+
+  Clipboard   = 30,  // both ways: u32 ClipFormat, data. Text is UTF-8 with
+                     // "\n" line endings; each side converts to its OS form.
+
+  // File transfer, viewer -> host (files dropped on the viewer window).
+  FileBegin   = 40,  // viewer->host: u32 id, u64 size, UTF-8 file name (no path)
+  FileData    = 41,  // viewer->host: u32 id, up to kFileChunk bytes, in order
+  FileEnd     = 42,  // viewer->host: u32 id
+  FileAck     = 43,  // host->viewer: u32 id, u64 bytes written so far
+  FileResult  = 44,  // host->viewer: u32 id, u8 FileStatus, UTF-8 message
+};
+
+enum class FileStatus : uint8_t {
+  Saved = 0,    // message: where it was saved
+  Refused = 1,  // message: why (disabled, no space, ...)
+  Failed = 2,   // message: what went wrong
+};
+constexpr size_t kFileChunk = 64u << 10;      // FileData payload size
+constexpr uint64_t kFileWindow = 1u << 20;    // max bytes sent but not yet acked
+constexpr uint64_t kFileAckEvery = 256u << 10;
+
+enum class ClipFormat : uint32_t {
+  Text = 1,
+};
+constexpr size_t kMaxClipboardBytes = 8u << 20;  // larger clipboards aren't synced
+
+// "\r\n" and lone "\r" -> "\n" (wire form of clipboard text).
+inline std::string toLf(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\r') {
+      out += '\n';
+      if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+enum class Codec : uint32_t {
+  Jpeg = 0,  // Msg::Frame
+  H264 = 1,  // Msg::Video
 };
 
 // Minimal little-endian serializer. (Both target platforms are little-endian.)

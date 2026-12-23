@@ -27,7 +27,8 @@ class ScreenCapture {
 
   virtual bool init(std::string& err) = 0;
   // Waits up to timeoutMs for a screen update. On NewFrame, `out` points at
-  // an internal buffer that stays valid until grab() returns the next NewFrame.
+  // an internal buffer that stays valid until a later grab() returns NewFrame
+  // or Lost: the host re-encodes the last image while the screen is idle.
   // Lost means the capture must be re-created (mode change, UAC, lock screen).
   // Stopped means the user of this machine ended the sharing (macOS menu bar).
   virtual Result grab(int timeoutMs, FrameView& out) = 0;

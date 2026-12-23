@@ -6,15 +6,25 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 ## Status (2026-12-23)
 
 - **Done on Windows** (MSYS2 MinGW64, GCC 15.2, CMake 4.2 + Ninja):
-  host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305.
-  Tested on one PC: password accept/reject, frame capture/stream, wire traffic is ciphertext.
-- **Built on macOS** (macOS 27, M4 Pro, Apple Clang 21): host and viewer. Tested there: login,
-  wrong password, version mismatch, a picture of the whole desktop, streaming real ScreenCaptureKit
-  frames of a test window at 3024×1964 (30 and 55 fps), and the input code with a recorder in place
-  of `CGEventPost`: AppKit understands its typing, shortcuts, multiple clicks, drags and scrolling.
+  host (`rdesk-host`) and viewer (`rdesk-viewer`), encrypted with SPAKE2 + XChaCha20-Poly1305,
+  video as H.264 through FFmpeg (JPEG fallback), clipboard text sync both ways, file transfer
+  viewer → host (drop on window / `--send`).
+  Tested on one PC: password accept/reject, wire traffic is ciphertext, H.264 with
+  nvenc/qsv/mf/libx264 streams and decodes correctly; clipboard both directions, no echo
+  loops (on one PC both ends share a clipboard, so cross-machine sync is still unverified);
+  files: 200 MB byte-identical at ~430 MB/s loopback, Unicode names, duplicates, refusals,
+  .part cleanup on disconnect, sanitizer unit tests (`build/rdesk-tests`).
+- **Done on macOS** (macOS 27, M4 Pro, Apple Clang 21): host and viewer with the same features.
+  Tested on one Mac: login, wrong password, version mismatch, a picture of the whole desktop
+  (before H.264 was merged), a test window at 3024×1964 and 30 fps through `h264_videotoolbox`
+  and JPEG, clipboard both ways without echo (on a private pasteboard), files (200 MB
+  byte-identical, bad names, refusals, .part cleanup), and the input code with a recorder in
+  place of `CGEventPost`: AppKit understands its typing, shortcuts, clicks, drags and scrolling.
 - **Not yet tested:** remote mouse/keyboard control between two machines, in either direction.
-- **Not rebuilt on Windows** since the macOS host was added: `main.cpp`, `capture_win.cpp` and
-  `input_win.cpp` changed slightly.
+- **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
+  Mac host answers a request, and a new decoder can start from that picture.
+- **Not rebuilt on Windows** since the macOS host was merged. Shared files and the `*_win.cpp`
+  files of capture and input changed slightly.
 
 ## Layout
 
@@ -24,6 +34,7 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/common/net.*` | yes | TCP sockets, Winsock or BSD via `#ifdef _WIN32` |
 | `src/common/jpeg.*` | yes | libjpeg-turbo (tj3 API), BGRA in/out. Temporary codec |
 | `src/common/secure.*` | yes | SPAKE2 handshake + `SecureChannel` (libsodium) |
+| `src/common/video.*` | yes | `H264Encoder` (BGRA in, Annex-B out) / `H264Decoder` (YUV 4:2:0 out), FFmpeg |
 | `src/host/capture.h` | yes | `ScreenCapture` interface: `checkAccess()`, `create()`, `init()`, `grab()` |
 | `src/host/capture_win.cpp` | Windows | DXGI Desktop Duplication |
 | `src/host/capture_mac.mm` | macOS | ScreenCaptureKit |
@@ -31,6 +42,12 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
 | `src/host/input_win.cpp` | Windows | `SendInput`, HID usage → set-1 scan code table |
 | `src/host/input_mac.mm` | macOS | `CGEventPost`, HID usage → `kVK_*` table |
 | `src/host/permission_mac.h` | macOS | Name of the app that needs the permissions, for the messages |
+| `src/host/clipboard.h` | yes | `Clipboard`: `start(onChange)`, `setText()` |
+| `src/host/clipboard_win.cpp` | Windows | Message-only window + `AddClipboardFormatListener` |
+| `src/host/clipboard_mac.mm` | macOS | Background thread polling `NSPasteboard.changeCount` |
+| `src/host/file_receiver.*` | yes | Saves dropped files; `sanitizeFileName()` |
+| `src/common/paths.h` | yes | UTF-8 ↔ `std::filesystem::path`, `downloadsDir()` |
+| `src/viewer/file_sender.*` | yes | Background sender, 1 MiB in-flight window (`kFileWindow`) |
 | `src/host/main.cpp` | yes | Host loop; the Windows-only bits are behind `#ifdef _WIN32` |
 | `src/viewer/main.cpp` | yes | SDL3 window, sends input |
 
@@ -43,13 +60,13 @@ cmake -S . -B build -G Ninja && cmake --build build
 
 macOS (Apple Clang, not GCC — ScreenCaptureKit needs Clang's blocks/ARC):
 ```sh
-brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium
+brew install cmake ninja pkg-config sdl3 jpeg-turbo libsodium ffmpeg
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
 ## Contracts every host must keep (the viewer depends on them)
 
-- **Protocol version 2** (`kProtocolVersion`). Don't change message layouts without bumping it
+- **Protocol version 4** (`kProtocolVersion`). Don't change message layouts without bumping it
   on both sides. Handshake and record format are documented at the top of `secure.h`.
 - **Pixels:** `FrameView` is 32-bit **BGRA**, `pitch` in bytes. ScreenCaptureKit can deliver
   `kCVPixelFormatType_32BGRA` directly.
@@ -67,28 +84,39 @@ cmake -S . -B build -G Ninja && cmake --build build
   Ctrl/Shift/Alt(Option)/GUI(Cmd). On macOS every event must carry the modifier flags, or
   shortcuts like Cmd+C won't register.
 - `grab(timeoutMs, out)` must block up to `timeoutMs` and return `NoChange` when nothing new
-  arrived. `out` must stay valid until the next `NewFrame`: `main.cpp` still sends it after a
-  `NoChange`.
+  arrived; `out` must stay valid until a later `grab()` returns `NewFrame` or `Lost` (the host
+  re-encodes the last image a few times while the screen is idle, to sharpen it).
 
 ## macOS host: what isn't obvious from the code
 
 - **Permissions** (Screen Recording, Accessibility) belong to the app that starts the host:
   Terminal, or whatever runs the shell. `checkAccess()` reports at startup what is missing and
   for which app. The Terminal panel in the Claude app counts as Claude, not as Terminal.
+- **Downloads folder:** macOS may ask before that app can open it, and the host then waits for
+  the answer. `openFilesFolder()` triggers this at startup; on the input thread it would block
+  the very mouse and keyboard needed to answer. (The prompt itself hasn't come up in a test.)
 - **Quartz takes injected events literally.** Click counts, drag events, modifier flags and the
   Caps Lock latch are all worked out in `input_mac.mm`; Windows does that by itself.
 - **ScreenCaptureKit can lose a reply for good** when two processes start capturing at the same
   moment (seen on macOS 27 with Apple's API alone). Hence the 3 s limit; `openCapture()` retries.
 - **Don't skip frames by their dirty rects:** the first full frame reports an empty one.
+- **`h264_videotoolbox` needs `AV_CODEC_FLAG_LOW_DELAY`.** Without it FFmpeg returns each picture
+  only with the next `encode()`. With it `encode()` waits for the hardware, about 18 ms at
+  3024×1964, so `--fps 60` reaches 47 fps. A single change shows after ~45 ms (without: ~65 ms).
+- **Clipboard:** files copied in Finder also offer their names as text; `clipboard_mac.mm` skips
+  them. Newer macOS versions can ask the user before a program reads the clipboard
+  (`NSPasteboard.accessBehavior`); on the test Mac it is "always allow".
 - **Testing without the permission:** a process may always capture its own windows, through
   `getCurrentProcessShareableContentWithCompletionHandler:`. To test input safely, link
-  `input_mac.mm` with your own `CGEventPost` that records the events.
+  `input_mac.mm` with your own `CGEventPost` that records the events. For the clipboard, redirect
+  `+[NSPasteboard generalPasteboard]` to a named pasteboard. `SDL_VIDEO_DRIVER=dummy` runs the
+  viewer without a window and without the real clipboard. Pass `--files-dir`.
 
 ## Next: tests that need a second machine
 
 1. Rebuild on Windows, then Windows viewer → Mac host and Mac viewer → Windows host over the
    LAN: typing, shortcuts, drags, double clicks, scrolling (1 line per notch on the Mac may turn
-   out too slow).
+   out too slow), clipboard both ways, a dropped file.
 2. On the Mac host while connected: change the resolution, let the display sleep, and stop the
    sharing from the menu bar (the viewer should be disconnected).
 
@@ -98,5 +126,18 @@ cmake -S . -B build -G Ninja && cmake --build build
 - Platform code lives behind the interfaces in `capture.h` / `input.h`; keep `#ifdef`s out of
   shared code where a separate file will do.
 - Testing on one machine: always pass `--view-only`, or injected input feeds back into itself.
-- `--save file.jpg` on the viewer saves the first frame and exits: use it for automated checks.
+- Automated checks: `rdesk-viewer ... --view-only --stats --seconds 10 --save last.jpg` prints
+  fps/bitrate/decode time and saves the last picture. Host `--codec jpeg` / `--encoder NAME`
+  switch codecs for comparison.
+- Clipboard rules (both platforms, both ends): wire text is UTF-8 with `\n` line endings
+  (`toLf()` in protocol.h); keep a "synced" copy and never send text equal to it (no echo
+  loops); never rewrite the clipboard with identical text; wait ~150 ms after a change before
+  reading (apps still writing it fail otherwise); don't send what was there before connecting.
+- File transfer rules: names from the peer are untrusted, always go through
+  `sanitizeFileName()` (and add a test case to `tests/sanitize_test.cpp` for any new rule);
+  write to `.part`, rename on completion, delete on failure/disconnect; never overwrite.
+  Always build paths with `pathFromUtf8()`: a plain `std::string` path breaks non-ASCII
+  names on Windows.
+- Colors: the encoder converts BGRA → YUV as BT.709 limited range and the viewer's SDL
+  texture is created with `SDL_COLORSPACE_BT709_LIMITED`. Keep both sides in sync.
 - Don't weaken the handshake (e.g. sending the password, skipping confirmation MACs).
