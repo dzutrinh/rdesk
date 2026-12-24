@@ -59,7 +59,13 @@ A small, cross-platform remote-desktop tool (think TeamViewer, LAN-only for now)
   copied the files the way Finder does, but not with it. Signing `rdesk.app` with a certificate.
 - **Not tested:** the viewer's half of keyframe recovery (decode error → `KeyframeRequest`). The
   Mac host answers a request, and a new decoder can start from that picture.
-- **Not rebuilt on Windows** since the macOS host was merged: see the next section.
+- **Windows caught up (2026-12-24):** builds clean with GCC 15.2, tests pass. Checked on the PC:
+  `--find` lists the PC by name and address, connecting by name, the new window at 150 %
+  (sharp, both panels, icon in the title bar), hiding while a viewer is connected (window and
+  taskbar button go, the tray icon is registered, the window comes back when the viewer leaves),
+  and `cmake --install build --prefix dist` starts with only `C:\Windows\System32` on PATH.
+  Windows viewer → Mac host over the LAN: 3024×1964 H.264 at ~25 fps, control works, but
+  scrolling on the Mac is too slow (1 line per notch).
 
 ## Windows: catch up with the Mac
 
@@ -81,26 +87,25 @@ none of it was ever compiled on Windows. In this order:
    then others can connect, but don't see the PC. Private networks only. To check on the PC alone:
    run `rdesk-host --view-only`, and `rdesk-viewer --find` in a second window. It should print the
    PC's own name and address; if not, it says why, and step 1's functions are the first suspects.
-3. **Look at the window** at 100, 125 and 150 % scaling, wide and at its smallest: `home.cpp` (the
+3. **Look at the window** at 100, 125 and 150 % scaling (150 % checked), wide and at its smallest: `home.cpp` (the
    two panels), `ui.cpp` (colors, Segoe UI, rows of the list), the toolbar in `src/app/main.cpp`. It
    was only ever seen on a Retina Mac at scale 1. Fix problems there, so that both systems
    keep the same window; no `#ifdef` for looks, except for the font.
 4. **Look at the icon** in Explorer, the taskbar, the title bar and the system tray, at the same
-   scalings. `rdesk.ico` has every size from 16 to 256 px, but for the tray SDL calls `LoadIcon`,
+   scalings (title bar at 150 % checked; the tray icon sits under *^* and wasn't seen yet). `rdesk.ico` has every size from 16 to 256 px, but for the tray SDL calls `LoadIcon`,
    which takes 32 px, and Windows shrinks that. If it is blurred, give `SDL_CreateTray` a picture of
    the right size. To change the icon, edit the drawings and run `make_icons.swift` on the Mac.
-5. **Hide while someone is connected.** `tray.cpp` does it on both systems, so fix problems there.
+5. **Hide while someone is connected** (hiding and coming back checked; not yet: *Open rdesk*,
+   minimized/maximized cases, focus, quitting). `tray.cpp` does it on both systems, so fix problems there.
    Connect with `rdesk-viewer 127.0.0.1 --view-only` and check: the window also leaves the taskbar;
    when the viewer stops, it comes back without taking the keyboard, and minimized if it was. *Open
    rdesk* brings it to the front, even after minimizing it. Closing and minimizing hide it again.
    Quitting removes the icon. A maximized window may take the keyboard when it comes back, because SDL
    maximizes it again with `SW_MAXIMIZE`.
-6. **Make `rdesk.exe` start with a double click,** the counterpart of `rdesk.app`. Today it finds its
-   DLLs only if `C:\msys64\mingw64\bin` is on PATH. Goal: a folder with `rdesk.exe` and every DLL it
-   needs that starts from Explorer without MSYS2. Something to try: a CMake `install(TARGETS rdesk
-   RUNTIME_DEPENDENCIES ...)` rule that searches `mingw64/bin` and leaves out the DLLs of Windows, or
-   copying what `ldd build/rdesk.exe` lists from there. Test it with a PATH of only
-   `C:\Windows\System32`. The firewall asks again, because its rules belong to the program's path.
+6. **Done: a folder that starts with a double click:** `cmake --install build --prefix dist`
+   (`install(... RUNTIME_DEPENDENCIES)` in `CMakeLists.txt`, searching `mingw64/bin`, Windows' own
+   DLLs left out). Checked with only `C:\Windows\System32` on PATH. The firewall asks again for
+   programs in `dist`, because its rules belong to the program's path.
 7. **Don't port** what exists only because of macOS: the bundle (`Info.plist.in`,
    `RDESK_SIGN_IDENTITY`), the permissions (`permission_mac.h`), `HostFinder::State::Blocked` and
    the retries in `Socket::connectTo()` (never used on Windows), the Download button for copied

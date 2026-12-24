@@ -60,8 +60,16 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-The executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3, turbojpeg,
-libsodium and FFmpeg DLLs).
+Started from `build`, the executables need `C:\msys64\mingw64\bin` on `PATH` (for the SDL3,
+turbojpeg, libsodium and FFmpeg DLLs). For a folder that starts with a double click, on any PC:
+
+```sh
+cmake --install build --prefix dist
+```
+
+`dist` then holds `rdesk.exe`, `rdesk-host.exe`, `rdesk-viewer.exe` and every DLL they load
+from MSYS2 (about 85, 140 MB, most of them FFmpeg's). Copy the whole folder. Windows Firewall
+asks again for programs in a new place.
 
 ## Build (macOS 12.3 or later, Apple Clang)
 

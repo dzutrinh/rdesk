@@ -159,3 +159,16 @@ if(TARGET rdesk_host)
 else()
   target_compile_definitions(rdesk PRIVATE RDESK_HAS_HOST=0)
 endif()
+
+# ---- Windows: a folder that starts with a double click -----------------------
+# cmake --install build --prefix dist  →  dist/rdesk.exe (+ CLI tools) and every MSYS2 DLL they
+# load, so nothing needs C:\msys64\mingw64\bin on PATH. Windows' own DLLs stay out.
+if(WIN32)
+  get_filename_component(RDESK_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  install(TARGETS rdesk rdesk-host rdesk-viewer
+    RUNTIME_DEPENDENCIES
+      PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
+      POST_EXCLUDE_REGEXES "[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\]"
+      DIRECTORIES "${RDESK_MINGW_BIN}"
+    RUNTIME DESTINATION .)
+endif()

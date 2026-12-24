@@ -2,3 +2,4 @@ build/
 .cache/
 *.jpg
 .DS_Store
+dist/
